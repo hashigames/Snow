@@ -23,6 +23,7 @@ import {
   createDiscoveryGrid,
   createInitialCoverStates,
   evaluateBallisticState,
+  getBridgeAt,
   getCoverProtectionPercent,
   getDiscoveryProgressPercent,
   getNextTimeOfDay,
@@ -31,13 +32,17 @@ import {
   getVehicleLedIntensities,
   isInWater,
   isSnowGroundForFootprints,
+  OUTPOST_SITES,
   predictCannonImpact,
   revealDiscoveryCircle,
+  RIVER_BRIDGE_SPECS,
   sampleDiscoveryAt,
   solveBallisticArcVelocity,
   WATER_LEVEL,
   WEATHER_PRESETS,
+  WORLD_HALF_EXTENT,
 } from './simulation';
+import { clearCampaignSave, loadCampaignSave, saveCampaignState } from './campaignStorage';
 
 test('colder temperatures progressively reduce unit movement speed', () => {
   const mild = computeUnitSpeedMultiplier(4, 'clear', 0);
@@ -292,4 +297,79 @@ test('vehicle terrain pose grounds vehicles on dry ground and exposes Base Yard 
   assert.ok(baseYardCam && baseYardCam.hotkey === '8');
   assert.ok(convoyCam && convoyCam.hotkey === '9');
 });
+
+test('3x frontier world supports 3 river bridges and Main Base plus 3 Outer Outposts', () => {
+  assert.ok(WORLD_HALF_EXTENT >= 160);
+  assert.equal(RIVER_BRIDGE_SPECS.length, 3);
+  for (const b of RIVER_BRIDGE_SPECS) {
+    const cx = getRiverCenterX(b.z);
+    const detected = getBridgeAt(cx, b.z);
+    assert.ok(detected && detected.id === b.id, `Expected bridge ${b.id} at (${cx}, ${b.z})`);
+  }
+
+  assert.equal(OUTPOST_SITES.length, 4);
+  const main = OUTPOST_SITES.find((s) => s.id === 'main-base');
+  assert.ok(main && main.maxHp === 2500);
+  assert.equal(isInWater(main.x, main.z), false);
+});
+
+test('campaignStorage roundtrips destruction, vehicles, outposts, and clears on reset', () => {
+  const mem = new Map<string, string>();
+  const mockStorage = {
+    getItem: (k: string) => mem.get(k) ?? null,
+    setItem: (k: string, v: string) => {
+      mem.set(k, v);
+    },
+    removeItem: (k: string) => {
+      mem.delete(k);
+    },
+  };
+
+  assert.equal(loadCampaignSave(mockStorage), null);
+
+  const ok = saveCampaignState(
+    {
+      version: 2,
+      savedAt: '2026-12-16T00:00:00Z',
+      weather: 'blizzard',
+      timeOfDay: 'night',
+      temperatureC: -20,
+      torchesLit: true,
+      mistEnabled: true,
+      autoCycleWeather: false,
+      autoCycleTime: false,
+      sirenCycleCount: 2,
+      inventory: {
+        scrap: 240,
+        mutagenCores: 3,
+        totalExp: 500,
+        level: 2,
+        secretWeapons: [],
+        defeatedAnomalies: 2,
+      },
+      world: {
+        mainBaseHp: 1850,
+        outposts: { 'main-base-citadel': { hp: 1850, maxHp: 2500, destroyed: false } },
+        destroyedTreeIds: ['tree-0', 'tree-4'],
+        destroyedRockIds: ['rock-1'],
+        destroyedCoverIds: ['cover-1'],
+        covers: [{ id: 'cover-1', hp: 0, maxHp: 100, status: 'destroyed' }],
+        heroes: { andree: { hp: 900, maxHp: 1000, dead: false, x: 14, z: -2 } },
+        vehicles: { 'frog-buggy': { x: 24, z: -10, facing: 0.4, hp: 260, destroyed: false } },
+      },
+    },
+    mockStorage,
+  );
+  assert.equal(ok, true);
+
+  const loaded = loadCampaignSave(mockStorage);
+  assert.ok(loaded);
+  assert.equal(loaded.world.mainBaseHp, 1850);
+  assert.deepEqual(loaded.world.destroyedTreeIds, ['tree-0', 'tree-4']);
+  assert.equal(loaded.world.vehicles['frog-buggy'].hp, 260);
+
+  clearCampaignSave(mockStorage);
+  assert.equal(loadCampaignSave(mockStorage), null);
+});
+
 

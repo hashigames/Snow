@@ -15,6 +15,8 @@ import {
   TIME_OF_DAY_PRESETS,
   WATER_LEVEL,
   WEATHER_PRESETS,
+  WORLD_HALF_EXTENT,
+  WORLD_PLAY_HALF_EXTENT,
   type CameraModeId,
   type DestructibleCoverState,
   type TimeOfDayKind,
@@ -27,7 +29,12 @@ import {
   createMistUniforms,
 } from '../engine/toonMaterials';
 import { WeatherAndPhysicsParticles } from '../engine/weatherSystem';
-import { buildWinterWorld, type TacticalTelemetry } from '../engine/worldBuilder';
+import {
+  buildWinterWorld,
+  type AnomalyBurnTickResult,
+  type CampaignWorldSnapshot,
+  type TacticalTelemetry,
+} from '../engine/worldBuilder';
 import { WinterAudioEngine } from '../engine/audio';
 import { R2AssetStreamer } from '../engine/glbStreamingLoader';
 import type { AssetProgressItem, CharacterId, SquadStance } from '../engine/r2Characters';
@@ -53,6 +60,19 @@ import {
   type OutpostPropKind,
   type SirenSnapshot,
 } from '../engine/SirenManager';
+import {
+  LevelEditorEngine,
+  type ActorPositionProbe,
+} from '../engine/LevelEditorEngine';
+import {
+  createEntityFromTemplate,
+  LEVEL_ENTITY_CATALOG,
+  type EditorGizmoMode,
+  type EditorTelemetryReport,
+  type LevelDesignDocument,
+  type LevelEntityRecord,
+} from '../engine/levelEditorTypes';
+import { snapWorldGroundY } from '../engine/levelMeshBuilders';
 
 export interface WorldHandle {
   selectCamera: (mode: CameraModeId) => void;
@@ -94,12 +114,31 @@ export interface WorldHandle {
   battleDefend: (heroId: CharacterId) => void;
   battleSwapReserve: (frontHeroId: CharacterId) => void;
   exitRpgBattle: () => BattleLootSummary | null;
+  // Level Editor Studio Controls
+  editorLoadDocument: (doc: LevelDesignDocument) => void;
+  editorUpsertEntity: (rec: LevelEntityRecord) => void;
+  editorSpawnTemplateAtFocus: (templateId: string) => LevelEntityRecord | null;
+  editorDuplicateEntity: (id: string) => LevelEntityRecord | null;
+  editorDeleteEntity: (id: string) => void;
+  editorSelectEntity: (id: string | null) => void;
+  editorSetGizmoMode: (mode: EditorGizmoMode) => void;
+  editorLoadR2Mesh: (id: string, url: string) => void;
+  editorApplyPlayTestSpawns: () => void;
+  editorTestStrikeEntity: (id: string) => void;
+  editorTestBuildNow: (id: string) => LevelEntityRecord | null;
+  editorTestHumanInteract: (id: string) => void;
+  // Campaign Persistence & Game Over Controls
+  getCampaignSnapshot: () => CampaignWorldSnapshot | null;
+  restoreCampaignSnapshot: (snap: CampaignWorldSnapshot, sirenCycleCount?: number) => void;
+  resetCampaignWorld: (freshCovers: DestructibleCoverState[]) => void;
+  getSirenCycleCount: () => number;
 }
 
 interface WorldCanvasProps {
   gameState: 'title' | 'playing' | 'paused';
   gameMode: GameModeFSM;
   placingPropKind: OutpostPropKind | null;
+  armedTemplateId: string | null;
   weather: WeatherKind;
   timeOfDay: TimeOfDayKind;
   temperatureC: number;
@@ -107,8 +146,11 @@ interface WorldCanvasProps {
   mistEnabled: boolean;
   squadStance: SquadStance;
   covers: DestructibleCoverState[];
+  initialCampaignWorld?: CampaignWorldSnapshot | null;
+  initialSirenCycleCount?: number;
   onCoverClick: (coverId: string) => void;
   onCoverDamage: (coverId: string, damage: number) => void;
+  onCoversBatchSync?: (updated: DestructibleCoverState[]) => void;
   onUnitSpeedReport: (speedMult: number) => void;
   onDiscoveryReport: (percent: number) => void;
   onTacticalReport: (telemetry: TacticalTelemetry) => void;
@@ -119,6 +161,13 @@ interface WorldCanvasProps {
   onAnomalyIntercept: (archetypeId: HorrorArchetypeId, illuminatedResolve: boolean) => void;
   onBattleReport: (snapshot: BattleUiSnapshot) => void;
   onDefensePlaced: (kind: OutpostPropKind) => void;
+  onCampaignStatusChange?: (status: AnomalyBurnTickResult) => void;
+  onGameOver?: (reason: 'main-base-destroyed' | 'all-heroes-dead') => void;
+  onEditorSelectEntity?: (id: string | null) => void;
+  onEditorPlaceEntity?: (rec: LevelEntityRecord) => void;
+  onEditorTransformEntity?: (rec: LevelEntityRecord) => void;
+  onEditorTelemetry?: (report: EditorTelemetryReport) => void;
+  onEditorResourceBonus?: (scrapDelta: number, coreDelta: number) => void;
 }
 
 function detectSoftwareWebGL(): boolean {
@@ -141,6 +190,7 @@ export const WorldCanvas = forwardRef<WorldHandle, WorldCanvasProps>(function Wo
     gameState,
     gameMode,
     placingPropKind,
+    armedTemplateId,
     weather,
     timeOfDay,
     temperatureC,
@@ -148,8 +198,11 @@ export const WorldCanvas = forwardRef<WorldHandle, WorldCanvasProps>(function Wo
     mistEnabled,
     squadStance,
     covers,
+    initialCampaignWorld = null,
+    initialSirenCycleCount = 0,
     onCoverClick,
     onCoverDamage,
+    onCoversBatchSync,
     onUnitSpeedReport,
     onDiscoveryReport,
     onTacticalReport,
@@ -160,6 +213,13 @@ export const WorldCanvas = forwardRef<WorldHandle, WorldCanvasProps>(function Wo
     onAnomalyIntercept,
     onBattleReport,
     onDefensePlaced,
+    onCampaignStatusChange,
+    onGameOver,
+    onEditorSelectEntity,
+    onEditorPlaceEntity,
+    onEditorTransformEntity,
+    onEditorTelemetry,
+    onEditorResourceBonus,
   },
   ref,
 ) {
@@ -171,6 +231,7 @@ export const WorldCanvas = forwardRef<WorldHandle, WorldCanvasProps>(function Wo
     gameState,
     gameMode,
     placingPropKind,
+    armedTemplateId,
     weather,
     timeOfDay,
     temperatureC,
@@ -183,6 +244,7 @@ export const WorldCanvas = forwardRef<WorldHandle, WorldCanvasProps>(function Wo
   stateRef.current.gameState = gameState;
   stateRef.current.gameMode = gameMode;
   stateRef.current.placingPropKind = placingPropKind;
+  stateRef.current.armedTemplateId = armedTemplateId;
   stateRef.current.weather = weather;
   stateRef.current.timeOfDay = timeOfDay;
   stateRef.current.temperatureC = temperatureC;
@@ -193,6 +255,7 @@ export const WorldCanvas = forwardRef<WorldHandle, WorldCanvasProps>(function Wo
   const callbacksRef = useRef({
     onCoverClick,
     onCoverDamage,
+    onCoversBatchSync,
     onUnitSpeedReport,
     onDiscoveryReport,
     onTacticalReport,
@@ -203,9 +266,17 @@ export const WorldCanvas = forwardRef<WorldHandle, WorldCanvasProps>(function Wo
     onAnomalyIntercept,
     onBattleReport,
     onDefensePlaced,
+    onCampaignStatusChange,
+    onGameOver,
+    onEditorSelectEntity,
+    onEditorPlaceEntity,
+    onEditorTransformEntity,
+    onEditorTelemetry,
+    onEditorResourceBonus,
   });
   callbacksRef.current.onCoverClick = onCoverClick;
   callbacksRef.current.onCoverDamage = onCoverDamage;
+  callbacksRef.current.onCoversBatchSync = onCoversBatchSync;
   callbacksRef.current.onUnitSpeedReport = onUnitSpeedReport;
   callbacksRef.current.onDiscoveryReport = onDiscoveryReport;
   callbacksRef.current.onTacticalReport = onTacticalReport;
@@ -216,6 +287,13 @@ export const WorldCanvas = forwardRef<WorldHandle, WorldCanvasProps>(function Wo
   callbacksRef.current.onAnomalyIntercept = onAnomalyIntercept;
   callbacksRef.current.onBattleReport = onBattleReport;
   callbacksRef.current.onDefensePlaced = onDefensePlaced;
+  callbacksRef.current.onCampaignStatusChange = onCampaignStatusChange;
+  callbacksRef.current.onGameOver = onGameOver;
+  callbacksRef.current.onEditorSelectEntity = onEditorSelectEntity;
+  callbacksRef.current.onEditorPlaceEntity = onEditorPlaceEntity;
+  callbacksRef.current.onEditorTransformEntity = onEditorTransformEntity;
+  callbacksRef.current.onEditorTelemetry = onEditorTelemetry;
+  callbacksRef.current.onEditorResourceBonus = onEditorResourceBonus;
 
   const engineRef = useRef<{
     cameraRig: MultiCameraRig;
@@ -226,6 +304,7 @@ export const WorldCanvas = forwardRef<WorldHandle, WorldCanvasProps>(function Wo
     streamer: R2AssetStreamer;
     siren: SirenManager;
     battle: BattleSystemRPG;
+    levelEditor: LevelEditorEngine;
     mistCanopyGroup: THREE.Group;
     mistCursorRing: THREE.Mesh;
     resetMist: () => void;
@@ -254,18 +333,44 @@ export const WorldCanvas = forwardRef<WorldHandle, WorldCanvasProps>(function Wo
       const pose = eng.world.focusUnitById(unitId);
       if (pose) {
         eng.cameraRig.focusOnWorldPoint(pose.x, pose.y, pose.z);
+        return;
+      }
+      const edUnit = eng.levelEditor.getSelectableProxies().find((p) => p.id === unitId);
+      if (edUnit) {
+        eng.cameraRig.focusOnWorldPoint(edUnit.x, edUnit.y, edUnit.z);
       }
     },
     selectAllByKind: (kind) => {
       const eng = engineRef.current;
       if (!eng) return;
-      const selected = eng.world.selectAllByKind(kind);
-      callbacksRef.current.onSelectionChange(selected);
+      const worldSelected = eng.world.selectAllByKind(kind);
+      const proxies = eng.levelEditor.getSelectableProxies();
+      const extra: SelectableUnitSummary[] = [];
+      for (const p of proxies) {
+        const matches = kind === 'all' || p.kind === kind;
+        eng.levelEditor.setMovableSelected(p.id, matches);
+        if (matches) {
+          extra.push({
+            id: p.id,
+            label: p.label,
+            kind: p.kind,
+            subType: p.subType,
+            x: p.x,
+            y: p.y,
+            z: p.z,
+            commandMode: p.commandMode,
+          });
+        }
+      }
+      callbacksRef.current.onSelectionChange([...worldSelected, ...extra]);
     },
     clearSelection: () => {
       const eng = engineRef.current;
       if (!eng) return;
       const selected = eng.world.setSelectedUnitIds([]);
+      for (const p of eng.levelEditor.getSelectableProxies()) {
+        if (p.selected) eng.levelEditor.setMovableSelected(p.id, false);
+      }
       callbacksRef.current.onSelectionChange(selected);
     },
     setSelectedUnitIds: (ids) => {
@@ -277,8 +382,24 @@ export const WorldCanvas = forwardRef<WorldHandle, WorldCanvasProps>(function Wo
     commandSelectedUnits: (action) => {
       const eng = engineRef.current;
       if (!eng) return;
-      const selected = eng.world.commandSelectedUnits(action);
-      callbacksRef.current.onSelectionChange(selected);
+      const worldSelected = eng.world.commandSelectedUnits(action);
+      const extra: SelectableUnitSummary[] = [];
+      for (const p of eng.levelEditor.getSelectableProxies()) {
+        if (p.selected) {
+          eng.levelEditor.commandMovableMode(p.id, action);
+          extra.push({
+            id: p.id,
+            label: p.label,
+            kind: p.kind,
+            subType: p.subType,
+            x: p.x,
+            y: p.y,
+            z: p.z,
+            commandMode: action,
+          });
+        }
+      }
+      callbacksRef.current.onSelectionChange([...worldSelected, ...extra]);
     },
     toggleTransformSelected: () => {
       const eng = engineRef.current;
@@ -431,6 +552,166 @@ export const WorldCanvas = forwardRef<WorldHandle, WorldCanvasProps>(function Wo
       callbacksRef.current.onSirenReport(eng.siren.getSnapshot());
       return loot;
     },
+    editorLoadDocument: (doc) => {
+      const eng = engineRef.current;
+      if (!eng) return;
+      eng.levelEditor.loadDocument(doc);
+      callbacksRef.current.onEditorTelemetry?.(eng.levelEditor.getTelemetryReport());
+    },
+    editorUpsertEntity: (rec) => {
+      const eng = engineRef.current;
+      if (!eng) return;
+      eng.levelEditor.addOrUpdateEntityRecord(rec);
+      callbacksRef.current.onEditorTelemetry?.(eng.levelEditor.getTelemetryReport());
+    },
+    editorSpawnTemplateAtFocus: (templateId) => {
+      const eng = engineRef.current;
+      if (!eng) return null;
+      const tpl = LEVEL_ENTITY_CATALOG.find((t) => t.templateId === templateId);
+      const focus = eng.cameraRig.getFocusPoint();
+      let sx = focus.x + (Math.random() - 0.5) * 3.5;
+      let sz = focus.z + (Math.random() - 0.5) * 3.5;
+      if (tpl?.waterOnly) {
+        sx = 0;
+        sz = 22;
+      }
+      const placed = eng.levelEditor.spawnAtPoint(templateId, sx, sz);
+      if (placed) {
+        const y = snapWorldGroundY(placed.position[0], placed.position[2], tpl?.waterOnly);
+        eng.cameraRig.focusOnWorldPoint(placed.position[0], y, placed.position[2]);
+        callbacksRef.current.onEditorTelemetry?.(eng.levelEditor.getTelemetryReport());
+      }
+      return placed;
+    },
+    editorDuplicateEntity: (id) => {
+      const eng = engineRef.current;
+      if (!eng) return null;
+      const copy = eng.levelEditor.duplicateEntity(id);
+      callbacksRef.current.onEditorTelemetry?.(eng.levelEditor.getTelemetryReport());
+      return copy;
+    },
+    editorDeleteEntity: (id) => {
+      const eng = engineRef.current;
+      if (!eng) return;
+      eng.levelEditor.removeEntity(id);
+      callbacksRef.current.onEditorTelemetry?.(eng.levelEditor.getTelemetryReport());
+    },
+    editorSelectEntity: (id) => {
+      const eng = engineRef.current;
+      if (!eng) return;
+      eng.levelEditor.selectEntity(id);
+    },
+    editorSetGizmoMode: (mode) => {
+      engineRef.current?.levelEditor.setGizmoMode(mode);
+    },
+    editorLoadR2Mesh: (id, url) => {
+      const eng = engineRef.current;
+      if (!eng) return;
+      void eng.levelEditor.applyR2MeshReplacement(id, url).then(() => {
+        callbacksRef.current.onEditorTelemetry?.(eng.levelEditor.getTelemetryReport());
+      });
+    },
+    editorApplyPlayTestSpawns: () => {
+      const eng = engineRef.current;
+      if (!eng) return;
+      const flags = eng.levelEditor.getSpawnFlagPositions();
+      const humanFlag = flags.find((f) => f.kind === 'human');
+      if (humanFlag) {
+        let idx = 0;
+        for (const m of eng.world.squadUnits.values()) {
+          const ox = humanFlag.x + ((idx % 3) - 1) * 1.9;
+          const oz = humanFlag.z + Math.floor(idx / 3) * 1.9;
+          const oy = Math.max(WATER_LEVEL, getTerrainHeight(ox, oz));
+          m.group.position.set(ox, oy, oz);
+          m.aiAgent.x = ox;
+          m.aiAgent.z = oz;
+          idx += 1;
+        }
+      }
+      const vehFlag = flags.find((f) => f.kind === 'vehicle');
+      if (vehFlag && eng.world.vehicleFleet.vehicles[0]) {
+        const v = eng.world.vehicleFleet.vehicles[0];
+        v.x = vehFlag.x;
+        v.z = vehFlag.z;
+        v.facing = vehFlag.rotationY;
+      }
+      for (const f of flags) {
+        if (f.kind === 'tank') {
+          const tpl = LEVEL_ENTITY_CATALOG.find((t) => t.templateId === 'tank-frostfang');
+          if (tpl) {
+            const rec = createEntityFromTemplate(
+              tpl,
+              [f.x, snapWorldGroundY(f.x, f.z), f.z],
+              `spawned-tank-${Math.random().toString(36).slice(2, 6)}`,
+            );
+            rec.rotationY = f.rotationY;
+            eng.levelEditor.addOrUpdateEntityRecord(rec, true);
+          }
+        } else if (f.kind === 'boat') {
+          const tpl = LEVEL_ENTITY_CATALOG.find((t) => t.templateId === 'boat-ice-cutter');
+          if (tpl) {
+            const rec = createEntityFromTemplate(
+              tpl,
+              [f.x, snapWorldGroundY(f.x, f.z, true), f.z],
+              `spawned-boat-${Math.random().toString(36).slice(2, 6)}`,
+            );
+            rec.rotationY = f.rotationY;
+            eng.levelEditor.addOrUpdateEntityRecord(rec, true);
+          }
+        }
+      }
+      callbacksRef.current.onEditorTelemetry?.(eng.levelEditor.getTelemetryReport());
+    },
+    editorTestStrikeEntity: (id) => {
+      const eng = engineRef.current;
+      if (!eng) return;
+      eng.levelEditor.damageEntity(id, 90);
+      callbacksRef.current.onEditorTelemetry?.(eng.levelEditor.getTelemetryReport());
+    },
+    editorTestBuildNow: (id) => {
+      const eng = engineRef.current;
+      if (!eng) return null;
+      const built = eng.levelEditor.triggerBuilderNow(id);
+      callbacksRef.current.onEditorTelemetry?.(eng.levelEditor.getTelemetryReport());
+      return built;
+    },
+    editorTestHumanInteract: (id) => {
+      const eng = engineRef.current;
+      if (!eng) return;
+      eng.levelEditor.triggerHumanInteraction(id);
+      const deltas = eng.levelEditor.consumeResourceDeltas();
+      if (deltas.scrap > 0 || deltas.cores > 0) {
+        callbacksRef.current.onEditorResourceBonus?.(deltas.scrap, deltas.cores);
+      }
+      callbacksRef.current.onEditorTelemetry?.(eng.levelEditor.getTelemetryReport());
+    },
+    getCampaignSnapshot: () => {
+      return engineRef.current?.world.getCampaignWorldSnapshot() ?? null;
+    },
+    restoreCampaignSnapshot: (snap, sirenCycleCount) => {
+      const eng = engineRef.current;
+      if (!eng) return;
+      eng.world.restoreCampaignWorldSnapshot(snap);
+      if (typeof sirenCycleCount === 'number') {
+        eng.siren.setCycleCount(sirenCycleCount);
+      }
+      callbacksRef.current.onCampaignStatusChange?.(eng.world.getCampaignStatusSummary());
+      callbacksRef.current.onSirenReport(eng.siren.getSnapshot());
+    },
+    resetCampaignWorld: (freshCovers) => {
+      const eng = engineRef.current;
+      if (!eng) return;
+      eng.siren.clearSiren();
+      eng.siren.setCycleCount(0);
+      eng.world.resetCampaignWorld(freshCovers);
+      eng.resetMist();
+      callbacksRef.current.onSelectionChange([]);
+      callbacksRef.current.onSirenReport(eng.siren.getSnapshot());
+      callbacksRef.current.onCampaignStatusChange?.(eng.world.getCampaignStatusSummary());
+    },
+    getSirenCycleCount: () => {
+      return engineRef.current?.siren.getCycleCount() ?? 0;
+    },
   }));
 
   // Update title-tour state when gameState changes
@@ -442,6 +723,13 @@ export const WorldCanvas = forwardRef<WorldHandle, WorldCanvasProps>(function Wo
       eng.audio.updateAmbience(stateRef.current.weather, 0, false);
     }
   }, [gameState]);
+
+  useEffect(() => {
+    const eng = engineRef.current;
+    if (!eng) return;
+    eng.levelEditor.setEditorMode(gameMode === 'MODE_EDITOR');
+    eng.levelEditor.root.visible = gameMode !== 'MODE_RPG_BATTLE';
+  }, [gameMode]);
 
   useEffect(() => {
     const eng = engineRef.current;
@@ -531,9 +819,9 @@ export const WorldCanvas = forwardRef<WorldHandle, WorldCanvasProps>(function Wo
     rimLight.position.set(-36, 18, 32);
     scene.add(rimLight);
 
-    // Fog-of-War Exploration Mist Grid & GPU DataTexture
-    const discoveryGrid = createDiscoveryGrid(128, 80);
-    revealDiscoveryCircle(discoveryGrid, 8, 0, 15);
+    // Fog-of-War Exploration Mist Grid & GPU DataTexture (aligned to 3x frontier extent)
+    const discoveryGrid = createDiscoveryGrid(160, WORLD_HALF_EXTENT);
+    revealDiscoveryCircle(discoveryGrid, 12, 0, 22);
     const discoveryTex = new THREE.DataTexture(
       discoveryGrid.data,
       discoveryGrid.size,
@@ -547,6 +835,7 @@ export const WorldCanvas = forwardRef<WorldHandle, WorldCanvasProps>(function Wo
     discoveryTex.needsUpdate = true;
 
     const mistUniforms = createMistUniforms(discoveryTex);
+    mistUniforms.uWorldHalfExtent.value = WORLD_HALF_EXTENT;
     mistUniforms.uMistColor.value.copy(bgColor);
     mistUniforms.uMistEnabled.value =
       stateRef.current.gameState === 'playing' && stateRef.current.mistEnabled ? 1.0 : 0.0;
@@ -556,6 +845,9 @@ export const WorldCanvas = forwardRef<WorldHandle, WorldCanvasProps>(function Wo
     const world = buildWinterWorld(textures, mistUniforms, covers, isSoftwareGl);
     for (const c of covers) {
       world.syncCoverVisual(c);
+    }
+    if (initialCampaignWorld) {
+      world.restoreCampaignWorldSnapshot(initialCampaignWorld);
     }
     scene.add(world.root);
 
@@ -569,6 +861,9 @@ export const WorldCanvas = forwardRef<WorldHandle, WorldCanvasProps>(function Wo
 
     // Survival-Horror Siren Manager, Single Anomaly Zone & Outpost Defenses
     const siren = new SirenManager(isSoftwareGl);
+    if (initialSirenCycleCount > 0) {
+      siren.setCycleCount(initialSirenCycleCount);
+    }
     world.root.add(siren.root);
 
     // Lightweight full-screen GLSL Horror Distortion, Heartbeat Vignette & Screech Shockwave
@@ -748,6 +1043,16 @@ export const WorldCanvas = forwardRef<WorldHandle, WorldCanvasProps>(function Wo
     });
     scene.add(battle.stageRoot);
 
+    // Level Editor & Interactive World Blueprint Engine (vehicles, tanks, boats, buildings, FX, 6 interactive behaviors)
+    const levelEditor = new LevelEditorEngine(isSoftwareGl, {
+      onExplosion: (heavy) => audio.playImpactCrunch(heavy),
+      onPickup: () => audio.playStealChime(false),
+      onGateToggle: () => audio.playBoardVehicleSound(true),
+      onSpawnUnit: () => audio.playBoardVehicleSound(false),
+      onFireIgnite: () => audio.playImpactCrunch(true),
+    });
+    scene.add(levelEditor.root);
+
     engineRef.current = {
       cameraRig,
       particles,
@@ -757,6 +1062,7 @@ export const WorldCanvas = forwardRef<WorldHandle, WorldCanvasProps>(function Wo
       streamer,
       siren,
       battle,
+      levelEditor,
       mistCanopyGroup: mistCanopy.mesh,
       mistCursorRing: mistCanopy.cursorRing,
       resetMist,
@@ -764,6 +1070,8 @@ export const WorldCanvas = forwardRef<WorldHandle, WorldCanvasProps>(function Wo
     };
     callbacksRef.current.onSirenReport(siren.getSnapshot());
     callbacksRef.current.onDiscoveryReport(getDiscoveryProgressPercent(discoveryGrid));
+    callbacksRef.current.onCampaignStatusChange?.(world.getCampaignStatusSummary());
+    callbacksRef.current.onEditorTelemetry?.(levelEditor.getTelemetryReport());
 
     if (!isSoftwareGl) {
       renderer.compile(scene, cameraRig.camera);
@@ -807,8 +1115,8 @@ export const WorldCanvas = forwardRef<WorldHandle, WorldCanvasProps>(function Wo
         wy = Math.max(WATER_LEVEL, pt.y);
         wz = pt.z;
       } else if (raycaster.ray.intersectPlane(fallbackPlane, planeHit)) {
-        wx = THREE.MathUtils.clamp(planeHit.x, -75, 75);
-        wz = THREE.MathUtils.clamp(planeHit.z, -75, 75);
+        wx = THREE.MathUtils.clamp(planeHit.x, -WORLD_PLAY_HALF_EXTENT, WORLD_PLAY_HALF_EXTENT);
+        wz = THREE.MathUtils.clamp(planeHit.z, -WORLD_PLAY_HALF_EXTENT, WORLD_PLAY_HALF_EXTENT);
         wy = Math.max(WATER_LEVEL, getTerrainHeight(wx, wz));
       } else {
         return;
@@ -830,9 +1138,51 @@ export const WorldCanvas = forwardRef<WorldHandle, WorldCanvasProps>(function Wo
       }
     };
 
+    const emitCombinedSelection = () => {
+      const base = world.getSelectedUnitSummaries();
+      const edProxies = levelEditor.getSelectableProxies();
+      if (edProxies.length === 0) {
+        callbacksRef.current.onSelectionChange(base);
+        return;
+      }
+      const extra: SelectableUnitSummary[] = [];
+      for (const p of edProxies) {
+        if (!p.selected) continue;
+        extra.push({
+          id: p.id,
+          label: p.label,
+          kind: p.kind,
+          subType: p.subType,
+          x: p.x,
+          y: p.y,
+          z: p.z,
+          commandMode: p.commandMode,
+        });
+      }
+      callbacksRef.current.onSelectionChange(extra.length > 0 ? [...base, ...extra] : base);
+    };
+
     const handlePointerMove = (e: PointerEvent) => {
+      if (stateRef.current.gameMode === 'MODE_EDITOR' && levelEditor.isDraggingGizmo()) {
+        const rect = renderer.domElement.getBoundingClientRect();
+        if (rect.width > 0 && rect.height > 0) {
+          const ndcX = ((e.clientX - rect.left) / rect.width) * 2 - 1;
+          const ndcY = -((e.clientY - rect.top) / rect.height) * 2 + 1;
+          const updated = levelEditor.handleEditorPointerMove(ndcX, ndcY, cameraRig.camera);
+          if (updated) {
+            callbacksRef.current.onEditorTransformEntity?.(updated);
+          }
+        }
+        return;
+      }
+
       updateMouseDiscovery(e.clientX, e.clientY);
-      if (leftDown && stateRef.current.gameState === 'playing' && marqueeRef.current) {
+      if (
+        leftDown &&
+        stateRef.current.gameState === 'playing' &&
+        stateRef.current.gameMode === 'MODE_RTS' &&
+        marqueeRef.current
+      ) {
         const moved = Math.hypot(e.clientX - leftDownX, e.clientY - leftDownY);
         if (moved > 6) {
           const box = normalizeMarqueeRect(leftDownX, leftDownY, e.clientX, e.clientY);
@@ -849,6 +1199,31 @@ export const WorldCanvas = forwardRef<WorldHandle, WorldCanvasProps>(function Wo
     };
 
     const handlePointerDown = (e: PointerEvent) => {
+      if (stateRef.current.gameMode === 'MODE_EDITOR') {
+        if (e.button === 0) {
+          const rect = renderer.domElement.getBoundingClientRect();
+          if (rect.width > 0 && rect.height > 0) {
+            const ndcX = ((e.clientX - rect.left) / rect.width) * 2 - 1;
+            const ndcY = -((e.clientY - rect.top) / rect.height) * 2 + 1;
+            const res = levelEditor.handleEditorPointerDown(
+              ndcX,
+              ndcY,
+              cameraRig.camera,
+              stateRef.current.armedTemplateId,
+            );
+            if (res.startedGizmoDrag) {
+              cameraRig.controls.enabled = false;
+            }
+            if (res.placed) {
+              callbacksRef.current.onEditorPlaceEntity?.(res.placed);
+              callbacksRef.current.onEditorTelemetry?.(levelEditor.getTelemetryReport());
+            }
+            callbacksRef.current.onEditorSelectEntity?.(res.hitEntityId);
+          }
+        }
+        return;
+      }
+
       if (e.button === 0) {
         leftDown = true;
         leftDownX = e.clientX;
@@ -863,6 +1238,16 @@ export const WorldCanvas = forwardRef<WorldHandle, WorldCanvasProps>(function Wo
     };
 
     const handlePointerUp = (e: PointerEvent) => {
+      if (stateRef.current.gameMode === 'MODE_EDITOR') {
+        if (levelEditor.isDraggingGizmo()) {
+          levelEditor.handleEditorPointerUp();
+          const preset = CAMERA_PRESETS.find((c) => c.id === cameraRig.getMode());
+          cameraRig.controls.enabled = preset ? preset.kind === 'rotational' : true;
+          callbacksRef.current.onEditorTelemetry?.(levelEditor.getTelemetryReport());
+        }
+        return;
+      }
+
       const gs = stateRef.current.gameState;
       if (e.button === 0 && leftDown) {
         leftDown = false;
@@ -891,21 +1276,27 @@ export const WorldCanvas = forwardRef<WorldHandle, WorldCanvasProps>(function Wo
           return;
         }
 
+        const additive = e.shiftKey || e.ctrlKey || e.metaKey;
         if (moved > 6) {
-          const selected = world.selectUnitsByMarquee(
+          if (!additive) {
+            for (const p of levelEditor.getSelectableProxies()) {
+              if (p.selected) levelEditor.setMovableSelected(p.id, false);
+            }
+          }
+          world.selectUnitsByMarquee(
             cameraRig.camera,
             leftDownX,
             leftDownY,
             e.clientX,
             e.clientY,
             rect,
-            e.shiftKey || e.ctrlKey || e.metaKey,
+            additive,
           );
-          callbacksRef.current.onSelectionChange(selected);
+          emitCombinedSelection();
           return;
         }
 
-        // Single Left-Click: select unit first (or Shift-toggle), else check cover strike
+        // Single Left-Click: select built-in unit or placed Tank/Boat/Vehicle/Pet, else check cover strike
         pointerNdc.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
         pointerNdc.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
         raycaster.setFromCamera(pointerNdc, cameraRig.camera);
@@ -916,12 +1307,47 @@ export const WorldCanvas = forwardRef<WorldHandle, WorldCanvasProps>(function Wo
           e.clientX,
           e.clientY,
           rect,
-          e.shiftKey || e.ctrlKey || e.metaKey,
+          additive,
         );
-        callbacksRef.current.onSelectionChange(clickRes.selected);
         if (clickRes.hitId) {
+          if (!additive) {
+            for (const p of levelEditor.getSelectableProxies()) {
+              if (p.selected) levelEditor.setMovableSelected(p.id, false);
+            }
+          }
+          emitCombinedSelection();
           return;
         }
+
+        // Check placed Level Editor movable units (Tanks, Vehicles, Boats, Humans, Pets)
+        const edProxies = levelEditor.getSelectableProxies();
+        if (edProxies.length > 0) {
+          const edRoots = edProxies.map((p) => p.object);
+          const edHits = raycaster.intersectObjects(edRoots, true);
+          if (edHits.length > 0) {
+            const edId = edHits[0].object.userData.__editorEntityId as string | undefined;
+            if (edId) {
+              if (!additive) {
+                world.setSelectedUnitIds([]);
+                for (const p of edProxies) {
+                  levelEditor.setMovableSelected(p.id, p.id === edId);
+                }
+              } else {
+                const cur = edProxies.find((p) => p.id === edId);
+                levelEditor.setMovableSelected(edId, !cur?.selected);
+              }
+              emitCombinedSelection();
+              return;
+            }
+          }
+        }
+
+        if (!additive) {
+          for (const p of edProxies) {
+            if (p.selected) levelEditor.setMovableSelected(p.id, false);
+          }
+        }
+        emitCombinedSelection();
 
         const coverHits = raycaster.intersectObjects(world.coverHitProxies, false);
         if (coverHits.length > 0) {
@@ -939,17 +1365,41 @@ export const WorldCanvas = forwardRef<WorldHandle, WorldCanvasProps>(function Wo
         const moved = Math.hypot(e.clientX - rightDownX, e.clientY - rightDownY);
         if (moved > 6) return; // Ignore camera orbit drags
 
-        if (world.getSelectedUnitIds().length === 0) return;
+        const edSelected = levelEditor.getSelectableProxies().filter((p) => p.selected);
+        if (world.getSelectedUnitIds().length === 0 && edSelected.length === 0) return;
 
         const rect = renderer.domElement.getBoundingClientRect();
         pointerNdc.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
         pointerNdc.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
         raycaster.setFromCamera(pointerNdc, cameraRig.camera);
 
-        const orderRes = world.issueRtsOrderAtRay(raycaster);
-        if (orderRes.orderKind) {
+        let orderedAny = false;
+        if (world.getSelectedUnitIds().length > 0) {
+          const orderRes = world.issueRtsOrderAtRay(raycaster);
+          if (orderRes.orderKind) orderedAny = true;
+        }
+        if (edSelected.length > 0) {
+          const terrainHits = raycaster.intersectObject(world.terrainMesh, false);
+          let tx: number | null = null;
+          let tz: number | null = null;
+          if (terrainHits.length > 0) {
+            tx = terrainHits[0].point.x;
+            tz = terrainHits[0].point.z;
+          } else if (raycaster.ray.intersectPlane(fallbackPlane, planeHit)) {
+            tx = THREE.MathUtils.clamp(planeHit.x, -WORLD_PLAY_HALF_EXTENT, WORLD_PLAY_HALF_EXTENT);
+            tz = THREE.MathUtils.clamp(planeHit.z, -WORLD_PLAY_HALF_EXTENT, WORLD_PLAY_HALF_EXTENT);
+          }
+          if (tx !== null && tz !== null) {
+            edSelected.forEach((p, idx) => {
+              const ox = (idx - (edSelected.length - 1) * 0.5) * 2.6;
+              levelEditor.issueMovableOrder(p.id, tx! + ox, tz!);
+            });
+            orderedAny = true;
+          }
+        }
+        if (orderedAny) {
           audio.unlock();
-          callbacksRef.current.onSelectionChange(orderRes.selected);
+          emitCombinedSelection();
         }
       }
     };
@@ -957,6 +1407,11 @@ export const WorldCanvas = forwardRef<WorldHandle, WorldCanvasProps>(function Wo
     const handleCancelDrag = () => {
       leftDown = false;
       rightDown = false;
+      if (levelEditor.isDraggingGizmo()) {
+        levelEditor.handleEditorPointerUp();
+        const preset = CAMERA_PRESETS.find((c) => c.id === cameraRig.getMode());
+        cameraRig.controls.enabled = preset ? preset.kind === 'rotational' : true;
+      }
       hideMarqueeBox();
     };
 
@@ -1009,6 +1464,8 @@ export const WorldCanvas = forwardRef<WorldHandle, WorldCanvasProps>(function Wo
     let lastReportTime = 0;
     let frameId = 0;
     let disposed = false;
+    const actorProbes: ActorPositionProbe[] = [];
+    const pendingCoverSync = new Map<string, DestructibleCoverState>();
 
     function afterDraw(cb: () => void) {
       const gl = renderer.getContext() as WebGL2RenderingContext;
@@ -1160,9 +1617,52 @@ export const WorldCanvas = forwardRef<WorldHandle, WorldCanvasProps>(function Wo
           );
 
           const squadPositions: Array<{ x: number; z: number }> = [];
+          actorProbes.length = 0;
           for (const m of world.squadUnits.values()) {
             const pose = world.getSquadMemberPose(m.id);
-            if (pose) squadPositions.push({ x: pose.x, z: pose.z });
+            if (pose) {
+              squadPositions.push({ x: pose.x, z: pose.z });
+              actorProbes.push({
+                id: m.id,
+                kind: 'human',
+                x: pose.x,
+                z: pose.z,
+              });
+            }
+          }
+          for (const veh of world.vehicleFleet.vehicles) {
+            actorProbes.push({
+              id: veh.id,
+              kind: 'vehicle',
+              x: veh.x,
+              z: veh.z,
+              label: veh.label,
+            });
+          }
+          actorProbes.push(
+            {
+              id: 'ship-flagship',
+              kind: 'boat',
+              x: world.ship.group.position.x,
+              z: world.ship.group.position.z,
+            },
+            {
+              id: 'ship-galleon',
+              kind: 'boat',
+              x: world.galleon.group.position.x,
+              z: world.galleon.group.position.z,
+            },
+          );
+
+          levelEditor.update(
+            dt,
+            simElapsed,
+            actorProbes,
+            gs === 'playing' && stateRef.current.gameMode === 'MODE_RTS',
+          );
+          const edDeltas = levelEditor.consumeResourceDeltas();
+          if (edDeltas.scrap > 0 || edDeltas.cores > 0) {
+            callbacksRef.current.onEditorResourceBonus?.(edDeltas.scrap, edDeltas.cores);
           }
 
           const sirenRes = siren.update({
@@ -1181,6 +1681,25 @@ export const WorldCanvas = forwardRef<WorldHandle, WorldCanvasProps>(function Wo
             const snap = siren.getAnomalySnapshot();
             if (snap) {
               callbacksRef.current.onAnomalyIntercept(snap.archetypeId, sirenRes.illuminatedResolve);
+            }
+          }
+
+          let campaignStatus: AnomalyBurnTickResult | null = null;
+          if (gs === 'playing' && stateRef.current.gameMode === 'MODE_RTS') {
+            campaignStatus = world.applyAnomalyBurnTick(
+              dt,
+              siren.getAnomalySnapshot(),
+              (cov) => {
+                pendingCoverSync.set(cov.id, cov);
+              },
+            );
+            if (campaignStatus.gameOverReason) {
+              if (pendingCoverSync.size > 0) {
+                callbacksRef.current.onCoversBatchSync?.(Array.from(pendingCoverSync.values()));
+                pendingCoverSync.clear();
+              }
+              callbacksRef.current.onCampaignStatusChange?.(campaignStatus);
+              callbacksRef.current.onGameOver?.(campaignStatus.gameOverReason);
             }
           }
 
@@ -1207,8 +1726,19 @@ export const WorldCanvas = forwardRef<WorldHandle, WorldCanvasProps>(function Wo
             callbacksRef.current.onDiscoveryReport(getDiscoveryProgressPercent(discoveryGrid));
             callbacksRef.current.onTacticalReport(world.getTacticalTelemetry());
             callbacksRef.current.onSirenReport(siren.getSnapshot());
-            if (world.getSelectedUnitIds().length > 0) {
-              callbacksRef.current.onSelectionChange(world.getSelectedUnitSummaries());
+            callbacksRef.current.onEditorTelemetry?.(levelEditor.getTelemetryReport());
+            if (pendingCoverSync.size > 0) {
+              callbacksRef.current.onCoversBatchSync?.(Array.from(pendingCoverSync.values()));
+              pendingCoverSync.clear();
+            }
+            if (campaignStatus) {
+              callbacksRef.current.onCampaignStatusChange?.(campaignStatus);
+            }
+            if (
+              world.getSelectedUnitIds().length > 0 ||
+              levelEditor.getSelectableProxies().some((p) => p.selected)
+            ) {
+              emitCombinedSelection();
             }
           }
         }
@@ -1266,6 +1796,7 @@ export const WorldCanvas = forwardRef<WorldHandle, WorldCanvasProps>(function Wo
       cameraRig.dispose();
       particles.dispose();
       battle.dispose();
+      levelEditor.dispose();
       siren.dispose();
       horrorOverlay.dispose();
       world.dispose();

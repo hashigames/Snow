@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import {
+  applyCoverDamage,
   classifyIceMountainSurface,
   computeIceMountainElevation,
   computeLighthouseBeamAngle,
@@ -7,6 +8,7 @@ import {
   computeTreeSwayAngles,
   computeUnitSpeedMultiplier,
   computeWaterWaveHeight,
+  getBridgeAt,
   getRiverCenterX,
   getRiverChannelFactor,
   getRoadFactor,
@@ -14,13 +16,19 @@ import {
   getWaterHalfWidth,
   isInWater,
   isSnowGroundForFootprints,
+  OUTPOST_SITES,
+  RIVER_BRIDGE_SPECS,
   smoothstep,
   TIME_OF_DAY_PRESETS,
   WATER_LEVEL,
+  WORLD_MESH_SIZE,
+  WORLD_PLAY_HALF_EXTENT,
   type DestructibleCoverState,
   type TimeOfDayKind,
   type WeatherKind,
 } from './simulation';
+import { HERO_KITS } from './HeroKits';
+import type { ActiveAnomalySnapshot } from './SirenManager';
 import type { GLTF } from 'three/addons/loaders/GLTFLoader.js';
 import type { ProceduralTexturePack } from './textures';
 import {
@@ -70,7 +78,6 @@ import {
   filterUnitsInMarquee,
   findNearestAvailableTransport,
   getCharacterAnimalSpecies,
-  MAX_VEHICLE_SEATS,
   mergeMarqueeSelection,
   normalizeMarqueeRect,
   resolveDisembarkPosition,
@@ -102,12 +109,83 @@ export interface TorchNode {
 }
 
 export interface DynamicTreeNode {
+  id: string;
   group: THREE.Group;
   upperBoughs: THREE.Group;
+  flameGroup: THREE.Group;
   x: number;
   z: number;
   baseRotY: number;
   stiffness: number;
+  hp: number;
+  maxHp: number;
+  destroyed: boolean;
+  burnFlashTimer: number;
+}
+
+export interface RockPropNode {
+  id: string;
+  mesh: THREE.Mesh;
+  rubbleMesh: THREE.Mesh;
+  flameGroup: THREE.Group;
+  x: number;
+  z: number;
+  hp: number;
+  maxHp: number;
+  destroyed: boolean;
+  burnFlashTimer: number;
+}
+
+export interface WorldBuildingNode {
+  id: string;
+  siteId: 'main-base' | 'outpost-alpha' | 'outpost-beta' | 'outpost-gamma';
+  label: string;
+  isMainBase: boolean;
+  x: number;
+  z: number;
+  hp: number;
+  maxHp: number;
+  destroyed: boolean;
+  burnFlashTimer: number;
+  group: THREE.Group;
+  intactGroup: THREE.Group;
+  rubbleGroup: THREE.Group;
+  flameGroup: THREE.Group;
+}
+
+export interface CampaignWorldSnapshot {
+  mainBaseHp: number;
+  outposts: Record<string, { hp: number; maxHp: number; destroyed: boolean }>;
+  destroyedTreeIds: string[];
+  destroyedRockIds: string[];
+  destroyedCoverIds: string[];
+  covers: Array<{ id: string; hp: number; maxHp: number; status: DestructibleCoverState['status'] }>;
+  heroes: Record<string, { hp: number; maxHp: number; dead: boolean; x: number; z: number }>;
+  vehicles: Record<string, { x: number; z: number; facing: number; hp: number; destroyed: boolean }>;
+}
+
+export interface AnomalyBurnTickResult {
+  mainBaseHp: number;
+  mainBaseMaxHp: number;
+  outposts: Array<{
+    id: string;
+    label: string;
+    hp: number;
+    maxHp: number;
+    destroyed: boolean;
+    isMainBase: boolean;
+  }>;
+  aliveHeroCount: number;
+  totalHeroCount: number;
+  destroyedCounts: {
+    trees: number;
+    rocks: number;
+    covers: number;
+    buildings: number;
+    vehicles: number;
+  };
+  anyHeroBurning: boolean;
+  gameOverReason: 'main-base-destroyed' | 'all-heroes-dead' | null;
 }
 
 export interface CoverVisualNode {
@@ -130,6 +208,10 @@ export interface SquadUnitNode {
   warmthRing: THREE.Mesh;
   selectionRing: THREE.Mesh;
   aiAgent: NpcAgentState;
+  hp: number;
+  maxHp: number;
+  dead: boolean;
+  burnFlashTimer: number;
   stepAccum: number;
   stepSide: 1 | -1;
   activeClipKey: string | null;
@@ -219,6 +301,8 @@ export interface BuiltWorld {
   waterMat: THREE.MeshToonMaterial;
   torches: TorchNode[];
   trees: DynamicTreeNode[];
+  rocks: RockPropNode[];
+  buildings: WorldBuildingNode[];
   covers: Map<string, CoverVisualNode>;
   coverHitProxies: THREE.Mesh[];
   squadUnits: Map<CharacterId, SquadUnitNode>;
@@ -284,6 +368,15 @@ export interface BuiltWorld {
   ) => { avgUnitSpeedMult: number };
   syncCoverVisual: (state: DestructibleCoverState) => void;
   setTorchesLit: (lit: boolean) => void;
+  applyAnomalyBurnTick: (
+    dt: number,
+    anomaly: ActiveAnomalySnapshot | null,
+    onCoverStateChanged?: (cover: DestructibleCoverState) => void,
+  ) => AnomalyBurnTickResult;
+  getCampaignStatusSummary: () => AnomalyBurnTickResult;
+  getCampaignWorldSnapshot: () => CampaignWorldSnapshot;
+  restoreCampaignWorldSnapshot: (snap: CampaignWorldSnapshot) => void;
+  resetCampaignWorld: (initialCoversReset: DestructibleCoverState[]) => void;
   dispose: () => void;
 }
 
@@ -341,8 +434,8 @@ function createFlameShaderMaterial(seed: number): THREE.ShaderMaterial {
 }
 
 function buildTerrainGeometry(): THREE.BufferGeometry {
-  const size = 220;
-  const segs = 152;
+  const size = WORLD_MESH_SIZE;
+  const segs = 176;
   const geo = new THREE.PlaneGeometry(size, size, segs, segs);
   geo.rotateX(-Math.PI / 2);
 
@@ -408,7 +501,7 @@ function buildTerrainGeometry(): THREE.BufferGeometry {
 }
 
 function buildWaterGeometry(): THREE.BufferGeometry {
-  const geo = new THREE.PlaneGeometry(195, 195, 96, 96);
+  const geo = new THREE.PlaneGeometry(350, 350, 112, 112);
   geo.rotateX(-Math.PI / 2);
   const pos = geo.attributes.position as THREE.BufferAttribute;
   const depthAttr = new Float32Array(pos.count);
@@ -516,10 +609,11 @@ function createAnimeWaterMaterial(
       float glint = smoothstep(0.72, 0.96, currentRipple) * (0.22 + fresnelW * 0.35);
       waterTint += vec3(0.85, 0.94, 1.0) * glint;
 
-      // Shoreline icy edge foam & bridge pier rapids
+      // Shoreline icy edge foam & 3-bridge pier rapids
       float shoreMask = smoothstep(0.04, 0.14, vChannelDepth) * (1.0 - smoothstep(0.18, 0.36, vChannelDepth));
       float shoreNoise = smoothstep(-0.15, 0.45, ripple2 * 0.6 + ripple3 * 0.4);
-      float bridgeRapids = (1.0 - smoothstep(1.2, 6.2, abs(vWorldPosW.z + 4.0))) * smoothstep(0.25, 0.75, currentRipple);
+      float bridgeDist = min(abs(vWorldPosW.z + 4.0), min(abs(vWorldPosW.z + 54.0), abs(vWorldPosW.z - 12.5)));
+      float bridgeRapids = (1.0 - smoothstep(1.2, 6.2, bridgeDist)) * smoothstep(0.25, 0.75, currentRipple);
       float foam = clamp(shoreMask * (0.45 + shoreNoise * 0.55) + bridgeRapids * 0.45 + uRain * 0.08 * shoreNoise, 0.0, 1.0);
 
       vec3 icyFoam = vec3(0.84, 0.94, 0.99);
@@ -629,6 +723,91 @@ function buildStoneBridge(
   deckSurface.receiveShadow = true;
   bridge.add(deckSurface);
 
+  return bridge;
+}
+
+function buildTimberBridge(
+  bridgeZ: number,
+  woodMat: THREE.MeshToonMaterial,
+  stoneMat: THREE.MeshToonMaterial,
+  snowMat: THREE.MeshToonMaterial,
+): THREE.Group {
+  const bridge = new THREE.Group();
+  const riverX = getRiverCenterX(bridgeZ);
+  bridge.position.set(riverX, WATER_LEVEL, bridgeZ);
+
+  const deckWidth = 19.2;
+  const deckDepth = 4.6;
+  const deckY = 2.65;
+
+  const deck = new THREE.Mesh(new THREE.BoxGeometry(deckWidth, 0.52, deckDepth), woodMat);
+  deck.position.set(0, deckY, 0);
+  deck.castShadow = true;
+  deck.receiveShadow = true;
+  bridge.add(deck);
+
+  for (const side of [-1, 1]) {
+    const rail = new THREE.Mesh(new THREE.BoxGeometry(deckWidth, 0.85, 0.22), woodMat);
+    rail.position.set(0, deckY + 0.68, side * (deckDepth * 0.5 - 0.18));
+    rail.castShadow = true;
+    bridge.add(rail);
+
+    const snowCap = new THREE.Mesh(new THREE.BoxGeometry(deckWidth - 0.4, 0.12, 0.42), snowMat);
+    snowCap.position.set(0, deckY + 1.14, side * (deckDepth * 0.5 - 0.18));
+    bridge.add(snowCap);
+
+    const pier = new THREE.Mesh(new THREE.BoxGeometry(2.6, 5.2, deckDepth + 0.4), stoneMat);
+    pier.position.set(side * (deckWidth * 0.5 - 1.2), 0.3, 0);
+    pier.castShadow = true;
+    bridge.add(pier);
+
+    const ramp = new THREE.Mesh(new THREE.BoxGeometry(4.2, 0.5, deckDepth - 0.2), woodMat);
+    ramp.position.set(side * (deckWidth * 0.5 + 1.7), deckY - 0.52, 0);
+    ramp.rotation.z = side * -0.24;
+    bridge.add(ramp);
+  }
+  return bridge;
+}
+
+function buildSteelTacticalBridge(
+  bridgeZ: number,
+  metalMat: THREE.MeshToonMaterial,
+  stoneMat: THREE.MeshToonMaterial,
+  snowMat: THREE.MeshToonMaterial,
+): THREE.Group {
+  const bridge = new THREE.Group();
+  const riverX = getRiverCenterX(bridgeZ);
+  bridge.position.set(riverX, WATER_LEVEL, bridgeZ);
+
+  const deckWidth = 20.4;
+  const deckDepth = 4.8;
+  const deckY = 2.7;
+
+  const deck = new THREE.Mesh(new THREE.BoxGeometry(deckWidth, 0.6, deckDepth), metalMat);
+  deck.position.set(0, deckY, 0);
+  deck.castShadow = true;
+  deck.receiveShadow = true;
+  bridge.add(deck);
+
+  for (const side of [-1, 1]) {
+    const girder = new THREE.Mesh(new THREE.BoxGeometry(deckWidth, 1.35, 0.35), metalMat);
+    girder.position.set(0, deckY + 0.88, side * (deckDepth * 0.5 - 0.22));
+    girder.castShadow = true;
+    bridge.add(girder);
+
+    const snowStrip = new THREE.Mesh(new THREE.BoxGeometry(deckWidth - 0.5, 0.12, 0.44), snowMat);
+    snowStrip.position.set(0, deckY + 1.6, side * (deckDepth * 0.5 - 0.22));
+    bridge.add(snowStrip);
+
+    const abutment = new THREE.Mesh(new THREE.BoxGeometry(3.2, 5.4, deckDepth + 0.4), stoneMat);
+    abutment.position.set(side * (deckWidth * 0.5 - 1.2), 0.3, 0);
+    bridge.add(abutment);
+
+    const ramp = new THREE.Mesh(new THREE.BoxGeometry(4.6, 0.52, deckDepth - 0.2), metalMat);
+    ramp.position.set(side * (deckWidth * 0.5 + 1.8), deckY - 0.52, 0);
+    ramp.rotation.z = side * -0.24;
+    bridge.add(ramp);
+  }
   return bridge;
 }
 
@@ -1762,24 +1941,24 @@ export function buildWinterWorld(
   terrainMesh.receiveShadow = true;
   root.add(terrainMesh);
 
-  // 1b. Jagged Alpine ICE Mountain Amphitheater framing the valley & northern river gorge
+  // 1b. Jagged Alpine ICE Mountain Amphitheater framing the 3x valley & northern canyon
   const mountainSpecs: Array<[number, number, number, number, number]> = [
     // Northern Glacial River Gorge Twin Massifs (flanking river entrance)
-    [-30, -64, 27, 36, 1.1],
-    [22, -66, 28, 38, 2.3],
+    [-58, -148, 38, 52, 1.1],
+    [48, -150, 40, 56, 2.3],
     // Northwest & West Horizon Range
-    [-56, -48, 26, 32, 3.4],
-    [-72, -16, 26, 29, 4.2],
-    [-70, 20, 25, 26, 5.1],
-    [-58, 56, 26, 25, 6.0],
+    [-132, -112, 36, 46, 3.4],
+    [-148, -42, 38, 42, 4.2],
+    [-146, 44, 36, 40, 5.1],
+    [-128, 116, 36, 38, 6.0],
     // Northeast & East Horizon Range
-    [52, -52, 27, 35, 2.9],
-    [72, -20, 26, 31, 3.8],
-    [74, 18, 25, 28, 4.7],
-    [58, 54, 26, 25, 5.5],
+    [128, -118, 38, 48, 2.9],
+    [148, -44, 38, 44, 3.8],
+    [146, 44, 36, 40, 4.7],
+    [126, 118, 36, 38, 5.5],
     // Far Southern Glacier Buttresses
-    [-14, 78, 27, 24, 6.4],
-    [24, 76, 25, 23, 7.2],
+    [-32, 148, 38, 38, 6.4],
+    [42, 148, 36, 36, 7.2],
   ];
   for (const [mx, mz, rad, peakH, seed] of mountainSpecs) {
     const peak = createIceMountainMesh(mx, mz, rad, peakH, seed, mountainMat);
@@ -1794,38 +1973,104 @@ export function buildWinterWorld(
   waterMesh.receiveShadow = true;
   root.add(waterMesh);
 
-  // 3. Stone Arch Bridge spanning the River at z = -4
+  // 3. Three Tactical Bridges across the Glacial River (North Timber, Central Stone, South Steel)
   const bridge = buildStoneBridge(textures, stoneMat, snowMat, gradientMap, mistUniforms);
   root.add(bridge);
-
-  // 4. Upgraded Half-Timbered Alpine Village Cottages & Cross-Braced Watchtower
-  const cottageSpecs: Array<{
-    x: number;
-    z: number;
-    rotY: number;
-    scale: number;
-    fence: boolean;
-  }> = [
-    { x: 22.0, z: -15.5, rotY: -0.45, scale: 1.08, fence: true },
-    { x: 29.5, z: -21.0, rotY: 0.32, scale: 0.96, fence: true },
-    { x: 17.5, z: -23.5, rotY: 0.78, scale: 0.94, fence: false },
-    { x: 25.5, z: 12.0, rotY: -1.1, scale: 1.02, fence: true },
-  ];
-  for (const cs of cottageSpecs) {
-    const cottage = buildCottage(
-      woodMat,
-      stoneMat,
-      plasterMat,
-      shingleMat,
-      snowMat,
-      glowMat,
-      cs.scale,
-      cs.fence,
-    );
-    cottage.position.set(cs.x, getTerrainHeight(cs.x, cs.z) - 0.14, cs.z);
-    cottage.rotation.y = cs.rotY;
-    root.add(cottage);
+  const northBridgeSpec = RIVER_BRIDGE_SPECS.find((b) => b.id === 'bridge-north-timber');
+  if (northBridgeSpec) {
+    root.add(buildTimberBridge(northBridgeSpec.z, woodMat, stoneMat, snowMat));
   }
+  const southBridgeSpec = RIVER_BRIDGE_SPECS.find((b) => b.id === 'bridge-south-steel');
+  if (southBridgeSpec) {
+    root.add(buildSteelTacticalBridge(southBridgeSpec.z, metalMat, stoneMat, snowMat));
+  }
+
+  // Shared burn-fire cone material & helper for Anomaly Torch Fire damage on buildings, rocks, trees
+  const hazardFlameMat = new THREE.MeshBasicMaterial({
+    color: 0xff5a18,
+    transparent: true,
+    opacity: 0.84,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+  });
+  const hazardFlameGeo = new THREE.ConeGeometry(0.46, 1.85, 7);
+  hazardFlameGeo.translate(0, 0.9, 0);
+  const createHazardFlameGroup = (scale = 1, count = 3): THREE.Group => {
+    const fg = new THREE.Group();
+    fg.visible = false;
+    for (let i = 0; i < count; i++) {
+      const m = new THREE.Mesh(hazardFlameGeo, hazardFlameMat);
+      const ang = (i / count) * Math.PI * 2;
+      m.position.set(Math.cos(ang) * 0.45 * scale, 0.25, Math.sin(ang) * 0.45 * scale);
+      m.scale.setScalar(scale);
+      fg.add(m);
+    }
+    return fg;
+  };
+
+  // 4. Main Base Citadel, Village Cottages & 3 Outer Outposts (all destructible by Anomaly Red-Darkness Fire)
+  const buildings: WorldBuildingNode[] = [];
+  const registerBuilding = (
+    id: string,
+    siteId: WorldBuildingNode['siteId'],
+    label: string,
+    isMainBase: boolean,
+    x: number,
+    z: number,
+    maxHp: number,
+    buildIntact: (intact: THREE.Group) => void,
+    rubbleScale = 1.0,
+  ): WorldBuildingNode => {
+    const g = new THREE.Group();
+    const gy = getTerrainHeight(x, z);
+    g.position.set(x, gy, z);
+
+    const intactGroup = new THREE.Group();
+    buildIntact(intactGroup);
+    g.add(intactGroup);
+
+    const rubbleGroup = new THREE.Group();
+    rubbleGroup.visible = false;
+    const charredBase = new THREE.Mesh(
+      new THREE.BoxGeometry(3.4 * rubbleScale, 0.42, 2.8 * rubbleScale),
+      new THREE.MeshStandardMaterial({ color: 0x1c1917, roughness: 0.95 }),
+    );
+    charredBase.position.y = 0.2;
+    rubbleGroup.add(charredBase);
+    for (let k = 0; k < 4; k++) {
+      const beam = new THREE.Mesh(
+        new THREE.BoxGeometry(1.9 * rubbleScale, 0.2, 0.25),
+        new THREE.MeshStandardMaterial({ color: 0x292524, roughness: 0.92 }),
+      );
+      beam.position.set((k - 1.5) * 0.65 * rubbleScale, 0.42, ((k % 2) - 0.5) * 0.7);
+      beam.rotation.set(0.18, k * 0.72, (k - 1.5) * 0.22);
+      rubbleGroup.add(beam);
+    }
+    g.add(rubbleGroup);
+
+    const flameGroup = createHazardFlameGroup(rubbleScale * 1.15, isMainBase ? 5 : 3);
+    g.add(flameGroup);
+
+    root.add(g);
+    const node: WorldBuildingNode = {
+      id,
+      siteId,
+      label,
+      isMainBase,
+      x,
+      z,
+      hp: maxHp,
+      maxHp,
+      destroyed: false,
+      burnFlashTimer: 0,
+      group: g,
+      intactGroup,
+      rubbleGroup,
+      flameGroup,
+    };
+    buildings.push(node);
+    return node;
+  };
 
   const lighthouse = buildCommandLighthouseBastion(
     textures,
@@ -1840,8 +2085,115 @@ export function buildWinterWorld(
     isSoftwareGl,
   );
   const flagMesh = lighthouse.flagMesh;
-  lighthouse.group.position.set(17.5, getTerrainHeight(17.5, -3.5) - 0.15, -3.5);
-  root.add(lighthouse.group);
+  const mainSite = OUTPOST_SITES[0]; // main-base at (17.5, -3.5), maxHp = 2500
+  registerBuilding(
+    'main-base-citadel',
+    'main-base',
+    mainSite.label,
+    true,
+    mainSite.x,
+    mainSite.z,
+    mainSite.maxHp,
+    (intact) => {
+      lighthouse.group.position.set(0, -0.15, 0);
+      intact.add(lighthouse.group);
+    },
+    1.55,
+  );
+
+  // Alpine Village Cottages near Main Base
+  const cottageSpecs: Array<{
+    id: string;
+    label: string;
+    x: number;
+    z: number;
+    rotY: number;
+    scale: number;
+    fence: boolean;
+  }> = [
+    { id: 'cottage-yard-w', label: 'Base Barracks Cottage', x: 22.0, z: -15.5, rotY: -0.45, scale: 1.08, fence: true },
+    { id: 'cottage-yard-e', label: 'East Quarter Lodge', x: 29.5, z: -21.0, rotY: 0.32, scale: 0.96, fence: true },
+    { id: 'cottage-north', label: 'North Ridge Cabin', x: 17.5, z: -23.5, rotY: 0.78, scale: 0.94, fence: false },
+    { id: 'cottage-south', label: 'Harbor Supply Cabin', x: 25.5, z: 12.0, rotY: -1.1, scale: 1.02, fence: true },
+  ];
+  for (const cs of cottageSpecs) {
+    registerBuilding(
+      cs.id,
+      'main-base',
+      cs.label,
+      false,
+      cs.x,
+      cs.z,
+      460,
+      (intact) => {
+        const cottage = buildCottage(
+          woodMat,
+          stoneMat,
+          plasterMat,
+          shingleMat,
+          snowMat,
+          glowMat,
+          cs.scale,
+          cs.fence,
+        );
+        cottage.position.set(0, -0.14, 0);
+        cottage.rotation.y = cs.rotY;
+        intact.add(cottage);
+      },
+      1.1,
+    );
+  }
+
+  // Three Outer Outposts (Alpha North Gorge, Beta West Canyon, Gamma East Ridge)
+  for (const site of OUTPOST_SITES) {
+    if (site.id === 'main-base') continue;
+    registerBuilding(
+      site.id,
+      site.id,
+      site.label,
+      false,
+      site.x,
+      site.z,
+      site.maxHp,
+      (intact) => {
+        const lodge = buildCottage(woodMat, stoneMat, plasterMat, shingleMat, snowMat, glowMat, 1.05, true);
+        lodge.position.set(0, -0.12, 0);
+        intact.add(lodge);
+
+        const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.06, 0.08, 5.2, 6), metalMat);
+        pole.position.set(-2.8, 2.6, 2.2);
+        intact.add(pole);
+
+        const outFlag = createClothFlagMesh(
+          1.45,
+          0.78,
+          10,
+          5,
+          textures.flagEnsignMap,
+          gradientMap,
+          mistUniforms,
+          1.2,
+          1.1,
+          false,
+        );
+        outFlag.mesh.position.set(-2.8, 4.95, 2.2);
+        intact.add(outFlag.mesh);
+
+        // Perimeter defensive stakes around each outpost
+        const pStakeGeo = new THREE.CylinderGeometry(0.12, 0.16, 2.0, 6);
+        for (let k = 0; k < 8; k++) {
+          const ang = (k / 8) * Math.PI * 2 + 0.2;
+          const stake = new THREE.Mesh(pStakeGeo, woodMat);
+          stake.position.set(Math.cos(ang) * 5.2, 0.9, Math.sin(ang) * 5.2);
+          stake.rotation.z = -Math.cos(ang) * 0.2;
+          stake.rotation.x = Math.sin(ang) * 0.2;
+          stake.castShadow = true;
+          intact.add(stake);
+        }
+      },
+      1.25,
+    );
+  }
 
   const palisadeGroup = new THREE.Group();
   const stakeGeo = new THREE.CylinderGeometry(0.14, 0.17, 2.3, 6);
@@ -1856,8 +2208,9 @@ export function buildWinterWorld(
   }
   root.add(palisadeGroup);
 
-  // 5. Rocky Gorge Cliffs & Boulders
+  // 5. Trackable Rocky Gorge Cliffs & Boulders across 3x Canyon (permanently shatterable by Torch Fire)
   const rockGeo = new THREE.DodecahedronGeometry(1.0, 0);
+  const rocks: RockPropNode[] = [];
   const rockClusters: Array<[number, number, number, number]> = [
     [-16, -24, 3.2, 2.6],
     [-19, -34, 4.4, 3.4],
@@ -1866,17 +2219,51 @@ export function buildWinterWorld(
     [-33, 16, 2.5, 1.8],
     [22, 24, 2.8, 1.9],
     [-32, -8, 3.0, 2.2],
+    [-46, -42, 3.4, 2.7],
+    [-70, -24, 4.1, 3.1],
+    [-74, 28, 3.8, 2.8],
+    [-44, 48, 3.3, 2.4],
+    [46, -42, 4.2, 3.3],
+    [76, -18, 3.7, 2.9],
+    [74, 32, 3.5, 2.6],
+    [36, 46, 3.0, 2.2],
+    [-22, -68, 4.4, 3.5],
+    [28, -64, 4.0, 3.1],
   ];
-  for (const [rx, rz, sx, sy] of rockClusters) {
-    const rock = new THREE.Mesh(rockGeo, stoneMat);
+  const scorchedStoneMat = new THREE.MeshStandardMaterial({ color: 0x262626, roughness: 0.95 });
+  rockClusters.forEach(([rx, rz, sx, sy], idx) => {
     const ry = getTerrainHeight(rx, rz);
+    const rock = new THREE.Mesh(rockGeo, stoneMat);
     rock.position.set(rx, ry + sy * 0.35, rz);
     rock.scale.set(sx, sy, sx * 0.85);
     rock.rotation.set(0.2, rx * 0.4, 0.15);
     rock.castShadow = true;
     rock.receiveShadow = true;
     root.add(rock);
-  }
+
+    const rubbleMesh = new THREE.Mesh(rockGeo, scorchedStoneMat);
+    rubbleMesh.position.set(rx, ry + 0.2, rz);
+    rubbleMesh.scale.set(sx * 0.85, 0.35, sx * 0.78);
+    rubbleMesh.visible = false;
+    root.add(rubbleMesh);
+
+    const flameGroup = createHazardFlameGroup(1.0, 3);
+    flameGroup.position.set(rx, ry + 0.2, rz);
+    root.add(flameGroup);
+
+    rocks.push({
+      id: `rock-${idx}`,
+      mesh: rock,
+      rubbleMesh,
+      flameGroup,
+      x: rx,
+      z: rz,
+      hp: 220,
+      maxHp: 220,
+      destroyed: false,
+      burnFlashTimer: 0,
+    });
+  });
 
   // 5b. Shoreline Glacial Ice Shelves & Crystal Ice Serac Formations
   const shelfSpecs: Array<{ z: number; side: -1 | 1; rad: number; seed: number }> = [
@@ -1927,14 +2314,16 @@ export function buildWinterWorld(
 
   // 5c. Golden-Tan Frosted Winter Reeds along river & lake banks (InstancedMesh)
   const reedPositions: Array<{ x: number; y: number; z: number; scale: number; rot: number }> = [];
-  for (let z = -34; z <= 42; z += 2.6) {
+  for (let z = -68; z <= 56; z += 2.8) {
     const center = getRiverCenterX(z) + (z > 10 ? -6.0 * Math.min(1, (z - 10) / 30) : 0);
     const halfW = getWaterHalfWidth(z);
     for (const side of [-1, 1]) {
       for (let k = 0; k < 2; k++) {
         const jitterZ = z + Math.sin(z * 1.7 + k + side) * 1.1;
         const rx = center + side * (halfW + 0.45 + k * 1.15 + Math.cos(jitterZ * 0.9) * 0.45);
-        if (Math.abs(jitterZ + 4.0) < 4.5) continue; // Keep bridge approaches clear
+        if (Math.abs(jitterZ + 4.0) < 4.5 || Math.abs(jitterZ + 54.0) < 4.5 || Math.abs(jitterZ - 12.5) < 4.5) {
+          continue; // Keep all 3 bridge approaches clear
+        }
         const ry = getTerrainHeight(rx, jitterZ);
         if (ry >= WATER_LEVEL + 0.05 && ry <= WATER_LEVEL + 1.25 && getRoadFactor(rx, jitterZ) < 0.2) {
           reedPositions.push({
@@ -2034,8 +2423,7 @@ export function buildWinterWorld(
     skiff,
     [
       { role: 'driver', localPos: [0, 0.36, -0.82], localYaw: 0, pose: 'driver' },
-      { role: 'copilot', localPos: [-0.26, 0.36, 0.38], localYaw: 0.14, pose: 'copilot' },
-      { role: 'passenger', localPos: [0.26, 0.36, 0.38], localYaw: -0.14, pose: 'copilot' },
+      { role: 'copilot', localPos: [0, 0.36, 0.38], localYaw: 0.08, pose: 'copilot' },
     ],
     gradientMap,
     mistUniforms,
@@ -2175,18 +2563,33 @@ export function buildWinterWorld(
     });
   });
 
-  // 8. Realistic Organic Multi-Limb Snow Pines & Winter Birches
+  // 8. ~185 Realistic Multi-Limb Snow Pines & Winter Birches across 3x Valley (Trackable & Burnable)
   const foliageGeo = createOrganicFoliageGeometry();
   const trees: DynamicTreeNode[] = [];
   const treeCandidates: Array<[number, number, number]> = [];
-  for (let i = 0; i < 66; i++) {
-    const angle = (i / 66) * Math.PI * 2 + (i % 3) * 0.18;
-    const ring = i % 3 === 0 ? 27 + (i % 5) * 3.5 : 36 + (i % 7) * 4.2;
-    const tx = Math.cos(angle) * ring + Math.sin(i * 1.7) * 4.5;
-    const tz = Math.sin(angle) * ring + Math.cos(i * 1.3) * 4.5;
+  for (let i = 0; i < 210; i++) {
+    const angle = (i / 210) * Math.PI * 2 + (i % 5) * 0.19;
+    const band = i % 4;
+    const ring =
+      band === 0
+        ? 28 + (i % 5) * 3.8
+        : band === 1
+          ? 48 + (i % 6) * 4.5
+          : band === 2
+            ? 70 + (i % 6) * 5.2
+            : 90 + (i % 5) * 4.8;
+    const tx = Math.cos(angle) * ring + Math.sin(i * 1.7) * 5.5;
+    const tz = Math.sin(angle) * ring + Math.cos(i * 1.3) * 5.5;
     if (isInWater(tx, tz) || getRoadFactor(tx, tz) > 0.25) continue;
-    if (Math.hypot(tx - 16, tz - 1) < 13) continue;
-    if (Math.hypot(tx - 24, tz + 18) < 12) continue;
+    let nearSite = false;
+    for (const s of OUTPOST_SITES) {
+      if (Math.hypot(tx - s.x, tz - s.z) < 11.5) {
+        nearSite = true;
+        break;
+      }
+    }
+    if (nearSite) continue;
+    if (Math.hypot(tx - 24, tz + 18) < 11.5) continue;
     if (Math.hypot(tx + 12, tz - 16) < 6.5) continue;
     treeCandidates.push([tx, tz, 0.85 + ((i * 37) % 10) * 0.055]);
   }
@@ -2208,13 +2611,23 @@ export function buildWinterWorld(
     group.position.set(tx, ty - 0.08, tz);
     group.rotation.y = idx * 0.95;
     root.add(group);
+
+    const flameGroup = createHazardFlameGroup(0.82, 2);
+    group.add(flameGroup);
+
     trees.push({
+      id: `tree-${idx}`,
       group,
       upperBoughs,
+      flameGroup,
       x: tx,
       z: tz,
       baseRotY: idx * 0.95,
       stiffness: 0.85 + (idx % 4) * 0.14,
+      hp: 100,
+      maxHp: 100,
+      destroyed: false,
+      burnFlashTimer: 0,
     });
   });
 
@@ -2241,9 +2654,9 @@ export function buildWinterWorld(
 
   const sampleGroundY = (x: number, z: number): number => {
     let groundY = getTerrainHeight(x, z);
-    const bridgeCenterX = getRiverCenterX(-4.0);
-    if (Math.abs(z + 4.0) < 2.2 && Math.abs(x - bridgeCenterX) < 8.8) {
-      groundY = Math.max(groundY, WATER_LEVEL + 3.05);
+    const bridge = getBridgeAt(x, z, 0.3, 0.2);
+    if (bridge) {
+      groundY = Math.max(groundY, bridge.deckY);
     }
     return groundY;
   };
@@ -2382,7 +2795,7 @@ export function buildWinterWorld(
         boardedTransportId: member ? member.boardedTransportId : undefined,
         seatRole: member ? member.seatRole : undefined,
         occupiedSeats: seats ? seats.getOccupiedCount() : undefined,
-        maxSeats: seats ? MAX_VEHICLE_SEATS : undefined,
+        maxSeats: seats ? seats.maxSeats : undefined,
         passengerLabels: seats ? seats.getOccupantLabels() : undefined,
       });
     }
@@ -2400,8 +2813,12 @@ export function buildWinterWorld(
   };
 
   const selectAllByKind = (kind: SelectableUnitKind | 'all'): SelectableUnitSummary[] => {
-    const matching =
-      kind === 'all' ? selectableRegistry.listAll() : selectableRegistry.listByKind(kind);
+    const matching = (
+      kind === 'all' ? selectableRegistry.listAll() : selectableRegistry.listByKind(kind)
+    ).filter((u) => {
+      if (u.kind !== 'human') return true;
+      return !squadUnits.get(u.id as CharacterId)?.dead;
+    });
     return setSelectedUnitIds(matching.map((u) => u.id));
   };
 
@@ -2417,7 +2834,10 @@ export function buildWinterWorld(
     canvasRect: { left: number; top: number; width: number; height: number },
     additive: boolean,
   ): { hitId: string | null; selected: SelectableUnitSummary[] } => {
-    const allUnits = selectableRegistry.listAll();
+    const allUnits = selectableRegistry.listAll().filter((u) => {
+      if (u.kind !== 'human') return true;
+      return !squadUnits.get(u.id as CharacterId)?.dead;
+    });
     let bestId: string | null = null;
     let bestRayDist = Infinity;
 
@@ -2479,6 +2899,9 @@ export function buildWinterWorld(
 
     const projected: ProjectedSelectableUnit[] = [];
     for (const adapter of selectableRegistry.listAll()) {
+      if (adapter.kind === 'human' && squadUnits.get(adapter.id as CharacterId)?.dead) {
+        continue;
+      }
       adapter.getWorldPosition(_projScratch);
       _projScratch.y += adapter.kind === 'human' ? 0.9 : 0.65;
       _projScratch.project(camera);
@@ -2513,11 +2936,11 @@ export function buildWinterWorld(
     let tx = 0;
     let tz = 0;
     if (groundHits.length > 0) {
-      tx = groundHits[0].point.x;
-      tz = groundHits[0].point.z;
+      tx = THREE.MathUtils.clamp(groundHits[0].point.x, -WORLD_PLAY_HALF_EXTENT, WORLD_PLAY_HALF_EXTENT);
+      tz = THREE.MathUtils.clamp(groundHits[0].point.z, -WORLD_PLAY_HALF_EXTENT, WORLD_PLAY_HALF_EXTENT);
     } else if (raycaster.ray.intersectPlane(_waterPlane, _planeHitScratch)) {
-      tx = Math.max(-55, Math.min(55, _planeHitScratch.x));
-      tz = Math.max(-55, Math.min(55, _planeHitScratch.z));
+      tx = Math.max(-WORLD_PLAY_HALF_EXTENT, Math.min(WORLD_PLAY_HALF_EXTENT, _planeHitScratch.x));
+      tz = Math.max(-WORLD_PLAY_HALF_EXTENT, Math.min(WORLD_PLAY_HALF_EXTENT, _planeHitScratch.z));
     } else {
       return { orderKind: null, x: 0, z: 0, selected: getSelectedUnitSummaries() };
     }
@@ -2839,10 +3262,12 @@ export function buildWinterWorld(
     const embarkedSelected: SquadUnitNode[] = [];
     const occupiedTransportSelected: WorldSelectableAdapter[] = [];
     const freeGroundSelected: SquadUnitNode[] = [];
+    const selectedVehicles: string[] = [];
 
     for (const id of selectedUnitIds) {
       const member = squadUnits.get(id as CharacterId);
       if (member) {
+        if (member.dead) continue;
         if (member.boardedTransportId) {
           embarkedSelected.push(member);
         } else {
@@ -2851,6 +3276,9 @@ export function buildWinterWorld(
         continue;
       }
       const adapter = selectableRegistry.get(id);
+      if (adapter?.kind === 'vehicle') {
+        selectedVehicles.push(adapter.id);
+      }
       if (adapter?.seatController && adapter.seatController.getOccupiedCount() > 0) {
         occupiedTransportSelected.push(adapter);
       }
@@ -2876,7 +3304,7 @@ export function buildWinterWorld(
         );
         m.boardedTransportId = null;
         m.seatRole = null;
-        m.group.visible = true;
+        m.group.visible = !m.dead;
         m.aiAgent.x = exitPt.x;
         m.aiAgent.z = exitPt.z;
         m.aiAgent.manualOrder = { type: 'hold', x: exitPt.x, z: exitPt.z };
@@ -2902,7 +3330,7 @@ export function buildWinterWorld(
           );
           m.boardedTransportId = null;
           m.seatRole = null;
-          m.group.visible = true;
+          m.group.visible = !m.dead;
           m.aiAgent.x = exitPt.x;
           m.aiAgent.z = exitPt.z;
           m.aiAgent.manualOrder = { type: 'hold', x: exitPt.x, z: exitPt.z };
@@ -2918,12 +3346,16 @@ export function buildWinterWorld(
       }
     }
 
-    // Priority 2: Board selected human/animal units onto nearest available vehicle/boat/robot (max 3 seats)
+    // Priority 2: Board selected human/animal units onto nearest available vehicle/boat/robot (2-seat small / 5-seat big)
     if (freeGroundSelected.length > 0) {
       let boardedAny = false;
       const transportAdapters = selectableRegistry
         .listAll()
-        .filter((a) => Boolean(a.seatController));
+        .filter((a) => {
+          if (!a.seatController) return false;
+          const veh = vehicleFleet.vehicles.find((v) => v.id === a.id);
+          return !veh || !veh.destroyed;
+        });
 
       for (const m of freeGroundSelected) {
         const candidates = transportAdapters.map((a) => {
@@ -2935,7 +3367,7 @@ export function buildWinterWorld(
             x: _transportPosScratch.x,
             z: _transportPosScratch.z,
             occupiedSeats: a.seatController!.getOccupiedCount(),
-            maxSeats: MAX_VEHICLE_SEATS,
+            maxSeats: a.seatController!.maxSeats,
           };
         });
 
@@ -2959,6 +3391,22 @@ export function buildWinterWorld(
       }
 
       if (boardedAny) {
+        onBoardSound?.(true);
+        return getSelectedUnitSummaries();
+      }
+    }
+
+    // Priority 3: Selected empty vehicle(s) pulse doors/hatches open on [E]
+    if (selectedVehicles.length > 0) {
+      let pulsed = false;
+      for (const vid of selectedVehicles) {
+        const veh = vehicleFleet.vehicles.find((v) => v.id === vid && !v.destroyed);
+        if (veh) {
+          veh.triggerDoorsOpen();
+          pulsed = true;
+        }
+      }
+      if (pulsed) {
         onBoardSound?.(true);
       }
     }
@@ -3060,6 +3508,7 @@ export function buildWinterWorld(
       manualOrder: null,
     };
 
+    const heroMaxHp = HERO_KITS[charId]?.baseHp ?? 1000;
     const member: SquadUnitNode = {
       id: charId,
       group,
@@ -3067,6 +3516,10 @@ export function buildWinterWorld(
       warmthRing,
       selectionRing,
       aiAgent,
+      hp: heroMaxHp,
+      maxHp: heroMaxHp,
+      dead: false,
+      burnFlashTimer: 0,
       stepAccum: 0,
       stepSide: 1,
       activeClipKey: null,
@@ -3288,7 +3741,7 @@ export function buildWinterWorld(
     mistUniforms.uShipA.value.set(ship.group.position.x, ship.group.position.z);
     mistUniforms.uShipB.value.set(galleon.group.position.x, galleon.group.position.z);
     lighthouse.update(elapsed, timeOfDay);
-    vehicleFleet.update(dt, elapsed, timeOfDay);
+    vehicleFleet.update(dt, elapsed, timeOfDay, windSpeedMps, gustPulse);
     if (scoutHeadlightA) {
       mistUniforms.uHeadlightA.value.set(scoutHeadlightA.x, scoutHeadlightA.z);
     }
@@ -3373,24 +3826,62 @@ export function buildWinterWorld(
     }
 
     for (const tr of trees) {
-      const { leanX, leanZ } = computeTreeSwayAngles(
-        tr.x,
-        tr.z,
-        elapsed,
-        windSpeedMps,
-        gustPulse,
-      );
-      tr.group.rotation.z = -leanX / tr.stiffness;
-      tr.group.rotation.x = leanZ / tr.stiffness;
-      tr.upperBoughs.rotation.z = (-leanX * 0.65) / tr.stiffness;
-      tr.upperBoughs.rotation.x = (leanZ * 0.65) / tr.stiffness;
+      if (tr.burnFlashTimer > 0) {
+        tr.burnFlashTimer = Math.max(0, tr.burnFlashTimer - dt);
+      }
+      tr.flameGroup.visible = !tr.destroyed && tr.burnFlashTimer > 0;
+      if (tr.flameGroup.visible) {
+        tr.flameGroup.children.forEach((ch, idx) => {
+          const fl = 0.8 + Math.sin(elapsed * 13 + idx * 1.9) * 0.25;
+          ch.scale.set(0.85, fl, 0.85);
+        });
+      }
+      if (!tr.destroyed) {
+        const { leanX, leanZ } = computeTreeSwayAngles(
+          tr.x,
+          tr.z,
+          elapsed,
+          windSpeedMps,
+          gustPulse,
+        );
+        tr.group.rotation.z = -leanX / tr.stiffness;
+        tr.group.rotation.x = leanZ / tr.stiffness;
+        tr.upperBoughs.rotation.z = (-leanX * 0.65) / tr.stiffness;
+        tr.upperBoughs.rotation.x = (leanZ * 0.65) / tr.stiffness;
+      }
+    }
+
+    for (const rk of rocks) {
+      if (rk.burnFlashTimer > 0) {
+        rk.burnFlashTimer = Math.max(0, rk.burnFlashTimer - dt);
+      }
+      rk.flameGroup.visible = !rk.destroyed && rk.burnFlashTimer > 0;
+      if (rk.flameGroup.visible) {
+        rk.flameGroup.children.forEach((ch, idx) => {
+          const fl = 0.82 + Math.sin(elapsed * 14 + idx * 2.1) * 0.26;
+          ch.scale.set(1, fl, 1);
+        });
+      }
+    }
+
+    for (const bld of buildings) {
+      if (bld.burnFlashTimer > 0) {
+        bld.burnFlashTimer = Math.max(0, bld.burnFlashTimer - dt);
+      }
+      bld.flameGroup.visible = bld.destroyed || bld.burnFlashTimer > 0;
+      if (bld.flameGroup.visible) {
+        bld.flameGroup.children.forEach((ch, idx) => {
+          const fl = 0.86 + Math.sin(elapsed * 11.5 + idx * 1.6) * 0.28;
+          ch.scale.set(bld.isMainBase ? 1.55 : 1.15, fl * (bld.isMainBase ? 1.45 : 1.15), bld.isMainBase ? 1.55 : 1.15);
+        });
+      }
     }
 
     npcAgentsBuffer.length = 0;
     const prevPos = new Map<CharacterId, { x: number; z: number }>();
     for (const m of squadUnits.values()) {
       prevPos.set(m.id, { x: m.aiAgent.x, z: m.aiAgent.z });
-      if (m.boardedTransportId) continue;
+      if (m.dead || m.boardedTransportId) continue;
       if (
         m.activeForm === 'animal' &&
         (canSpeciesFly(m.animalSpecies) || canSpeciesSwim(m.animalSpecies) || m.actionTimer > 0)
@@ -3428,6 +3919,15 @@ export function buildWinterWorld(
 
     for (const m of squadUnits.values()) {
       const agent = m.aiAgent;
+      if (m.burnFlashTimer > 0) {
+        m.burnFlashTimer = Math.max(0, m.burnFlashTimer - dt);
+      }
+
+      if (m.dead) {
+        m.group.visible = false;
+        m.selectionRing.visible = false;
+        continue;
+      }
 
       if (m.boardedTransportId) {
         const transport = selectableRegistry.get(m.boardedTransportId);
@@ -3671,10 +4171,12 @@ export function buildWinterWorld(
         m.rig.mixer.update(dt * animRate);
       }
 
-      // Ring color communicates live intelligent AI state & cold/warmth telemetry
+      // Ring color communicates live burn hazard, AI state & cold/warmth telemetry
       const ringMat = m.warmthRing.material as THREE.MeshBasicMaterial;
       const warmthBonus = computeTorchWarmthBonus(agent.x, agent.z, torches);
-      if (m.activeForm === 'animal' && m.animalSpecies) {
+      if (m.burnFlashTimer > 0) {
+        ringMat.color.setHex(0xff3b1f);
+      } else if (m.activeForm === 'animal' && m.animalSpecies) {
         ringMat.color.setHex(getSpeciesVfxPalette(m.animalSpecies).primaryHex);
       } else if (agent.aiState === 'evade-slam') {
         ringMat.color.setHex(0xf43f5e);
@@ -3692,6 +4194,352 @@ export function buildWinterWorld(
     }
 
     return { avgUnitSpeedMult };
+  };
+
+  const getCampaignStatusSummary = (): AnomalyBurnTickResult => {
+    const mainBase = buildings.find((b) => b.isMainBase);
+    const outposts = OUTPOST_SITES.map((site) => {
+      const b = buildings.find((item) => item.siteId === site.id && (site.id === 'main-base' ? item.isMainBase : item.id === site.id));
+      return {
+        id: site.id,
+        label: site.label,
+        hp: b ? Math.round(b.hp) : site.maxHp,
+        maxHp: site.maxHp,
+        destroyed: b ? b.destroyed : false,
+        isMainBase: site.id === 'main-base',
+      };
+    });
+
+    const totalHeroCount = Math.max(6, squadUnits.size);
+    let aliveHeroCount = 0;
+    let anyHeroBurning = false;
+    if (squadUnits.size === 0) {
+      aliveHeroCount = 6;
+    } else {
+      for (const m of squadUnits.values()) {
+        if (!m.dead) aliveHeroCount += 1;
+        if (m.burnFlashTimer > 0 && !m.dead) anyHeroBurning = true;
+      }
+    }
+
+    const destroyedTrees = trees.filter((t) => t.destroyed).length;
+    const destroyedRocks = rocks.filter((r) => r.destroyed).length;
+    const destroyedCovers = coverStatesSnapshot.filter((c) => c.status === 'destroyed').length;
+    const destroyedBuildings = buildings.filter((b) => b.destroyed).length;
+    const destroyedVehicles = vehicleFleet.vehicles.filter((v) => v.destroyed).length;
+
+    let gameOverReason: AnomalyBurnTickResult['gameOverReason'] = null;
+    if (mainBase?.destroyed) {
+      gameOverReason = 'main-base-destroyed';
+    } else if (squadUnits.size > 0 && aliveHeroCount === 0) {
+      gameOverReason = 'all-heroes-dead';
+    }
+
+    return {
+      mainBaseHp: mainBase ? Math.round(mainBase.hp) : 2500,
+      mainBaseMaxHp: mainBase ? mainBase.maxHp : 2500,
+      outposts,
+      aliveHeroCount,
+      totalHeroCount,
+      destroyedCounts: {
+        trees: destroyedTrees,
+        rocks: destroyedRocks,
+        covers: destroyedCovers,
+        buildings: destroyedBuildings,
+        vehicles: destroyedVehicles,
+      },
+      anyHeroBurning,
+      gameOverReason,
+    };
+  };
+
+  const applyAnomalyBurnTick = (
+    dt: number,
+    anomaly: ActiveAnomalySnapshot | null,
+    onCoverStateChanged?: (cover: DestructibleCoverState) => void,
+  ): AnomalyBurnTickResult => {
+    if (anomaly && dt > 0) {
+      const r = anomaly.fireRadius;
+
+      // 1. Burn & permanently destroy trees inside anomaly Torch Fire radius
+      for (const tr of trees) {
+        if (tr.destroyed) continue;
+        if (Math.hypot(tr.x - anomaly.x, tr.z - anomaly.z) <= r) {
+          tr.burnFlashTimer = 0.45;
+          tr.hp = Math.max(0, tr.hp - 55 * dt);
+          if (tr.hp <= 0) {
+            tr.destroyed = true;
+            tr.upperBoughs.visible = false;
+            tr.group.scale.set(0.85, 0.36, 0.85);
+            tr.flameGroup.visible = false;
+          }
+        }
+      }
+
+      // 2. Burn & shatter rocks/stones into permanent rubble
+      for (const rk of rocks) {
+        if (rk.destroyed) continue;
+        if (Math.hypot(rk.x - anomaly.x, rk.z - anomaly.z) <= r + 1.0) {
+          rk.burnFlashTimer = 0.45;
+          rk.hp = Math.max(0, rk.hp - 48 * dt);
+          if (rk.hp <= 0) {
+            rk.destroyed = true;
+            rk.mesh.visible = false;
+            rk.rubbleMesh.visible = true;
+            rk.flameGroup.visible = false;
+          }
+        }
+      }
+
+      // 3. Burn destructible cover walls/barricades permanently
+      for (let i = 0; i < coverStatesSnapshot.length; i++) {
+        const cov = coverStatesSnapshot[i];
+        if (cov.status === 'destroyed') continue;
+        if (Math.hypot(cov.x - anomaly.x, cov.z - anomaly.z) <= r + 0.8) {
+          const { next } = applyCoverDamage(cov, 42 * dt);
+          if (next.hp !== cov.hp || next.status !== cov.status) {
+            syncCoverVisual(next);
+            onCoverStateChanged?.(next);
+          }
+        }
+      }
+
+      // 4. Burn buildings (Main Base Citadel, cottages, and 3 Outer Outposts)
+      for (const bld of buildings) {
+        if (bld.destroyed) continue;
+        if (Math.hypot(bld.x - anomaly.x, bld.z - anomaly.z) <= r + (bld.isMainBase ? 4.2 : 2.5)) {
+          bld.burnFlashTimer = 0.45;
+          bld.hp = Math.max(0, bld.hp - 65 * dt);
+          if (bld.hp <= 0) {
+            bld.destroyed = true;
+            bld.intactGroup.visible = false;
+            bld.rubbleGroup.visible = true;
+          }
+        }
+      }
+
+      // 5. Burn land vehicles (reducing HP; wrecks permanently at 0 HP & ejects crew)
+      for (const veh of vehicleFleet.vehicles) {
+        if (veh.destroyed) continue;
+        if (Math.hypot(veh.x - anomaly.x, veh.z - anomaly.z) <= r + 1.5) {
+          const dmgRes = veh.applyDamage(34 * dt);
+          if (dmgRes.destroyedNow && dmgRes.ejectedIds.length > 0) {
+            dmgRes.ejectedIds.forEach((charId, idx) => {
+              const m = squadUnits.get(charId as CharacterId);
+              if (!m) return;
+              const exitPt = resolveDisembarkPosition(
+                veh.x,
+                veh.z,
+                idx,
+                false,
+                isInWater,
+                getRiverCenterX,
+                getWaterHalfWidth,
+              );
+              m.boardedTransportId = null;
+              m.seatRole = null;
+              m.group.visible = !m.dead;
+              m.aiAgent.x = exitPt.x;
+              m.aiAgent.z = exitPt.z;
+              m.aiAgent.manualOrder = { type: 'hold', x: exitPt.x, z: exitPt.z };
+              m.group.position.set(exitPt.x, sampleGroundY(exitPt.x, exitPt.z), exitPt.z);
+            });
+          }
+        }
+      }
+
+      // 6. Burn exposed grounded heroes inside fire radius
+      for (const m of squadUnits.values()) {
+        if (m.dead || m.boardedTransportId) continue;
+        if (Math.hypot(m.aiAgent.x - anomaly.x, m.aiAgent.z - anomaly.z) <= r) {
+          m.burnFlashTimer = 0.45;
+          m.hp = Math.max(0, m.hp - 52 * dt);
+          if (m.hp <= 0) {
+            m.dead = true;
+            m.group.visible = false;
+            m.selectionRing.visible = false;
+            if (selectedUnitIds.includes(m.id)) {
+              setSelectedUnitIds(selectedUnitIds.filter((id) => id !== m.id));
+            }
+          }
+        }
+      }
+    }
+
+    return getCampaignStatusSummary();
+  };
+
+  const getCampaignWorldSnapshot = (): CampaignWorldSnapshot => {
+    const mainBase = buildings.find((b) => b.isMainBase);
+    const outposts: CampaignWorldSnapshot['outposts'] = {};
+    for (const bld of buildings) {
+      outposts[bld.id] = {
+        hp: Math.round(bld.hp),
+        maxHp: bld.maxHp,
+        destroyed: bld.destroyed,
+      };
+    }
+
+    const heroes: CampaignWorldSnapshot['heroes'] = {};
+    for (const m of squadUnits.values()) {
+      heroes[m.id] = {
+        hp: Math.round(m.hp),
+        maxHp: m.maxHp,
+        dead: m.dead,
+        x: m.aiAgent.x,
+        z: m.aiAgent.z,
+      };
+    }
+
+    const vehicles: CampaignWorldSnapshot['vehicles'] = {};
+    for (const v of vehicleFleet.vehicles) {
+      vehicles[v.id] = {
+        x: Number(v.x.toFixed(2)),
+        z: Number(v.z.toFixed(2)),
+        facing: Number(v.facing.toFixed(3)),
+        hp: Math.round(v.hp),
+        destroyed: v.destroyed,
+      };
+    }
+
+    return {
+      mainBaseHp: mainBase ? Math.round(mainBase.hp) : 2500,
+      outposts,
+      destroyedTreeIds: trees.filter((t) => t.destroyed).map((t) => t.id),
+      destroyedRockIds: rocks.filter((r) => r.destroyed).map((r) => r.id),
+      destroyedCoverIds: coverStatesSnapshot.filter((c) => c.status === 'destroyed').map((c) => c.id),
+      covers: coverStatesSnapshot.map((c) => ({
+        id: c.id,
+        hp: Math.round(c.hp),
+        maxHp: c.maxHp,
+        status: c.status,
+      })),
+      heroes,
+      vehicles,
+    };
+  };
+
+  const restoreCampaignWorldSnapshot = (snap: CampaignWorldSnapshot): void => {
+    const deadTrees = new Set(snap.destroyedTreeIds ?? []);
+    for (const tr of trees) {
+      const isDest = deadTrees.has(tr.id);
+      tr.destroyed = isDest;
+      tr.hp = isDest ? 0 : tr.maxHp;
+      tr.upperBoughs.visible = !isDest;
+      tr.group.scale.set(isDest ? 0.85 : 1, isDest ? 0.36 : 1, isDest ? 0.85 : 1);
+      tr.flameGroup.visible = false;
+    }
+
+    const deadRocks = new Set(snap.destroyedRockIds ?? []);
+    for (const rk of rocks) {
+      const isDest = deadRocks.has(rk.id);
+      rk.destroyed = isDest;
+      rk.hp = isDest ? 0 : rk.maxHp;
+      rk.mesh.visible = !isDest;
+      rk.rubbleMesh.visible = isDest;
+      rk.flameGroup.visible = false;
+    }
+
+    for (const savedCov of snap.covers ?? []) {
+      const existing = coverStatesSnapshot.find((c) => c.id === savedCov.id);
+      if (existing) {
+        syncCoverVisual({
+          ...existing,
+          hp: savedCov.hp,
+          status: savedCov.status,
+        });
+      }
+    }
+
+    for (const bld of buildings) {
+      const st = snap.outposts?.[bld.id];
+      if (st) {
+        bld.hp = st.hp;
+        bld.destroyed = st.destroyed;
+        bld.intactGroup.visible = !st.destroyed;
+        bld.rubbleGroup.visible = st.destroyed;
+      } else if (bld.isMainBase && typeof snap.mainBaseHp === 'number') {
+        bld.hp = snap.mainBaseHp;
+        bld.destroyed = snap.mainBaseHp <= 0;
+        bld.intactGroup.visible = !bld.destroyed;
+        bld.rubbleGroup.visible = bld.destroyed;
+      }
+    }
+
+    for (const v of vehicleFleet.vehicles) {
+      const vs = snap.vehicles?.[v.id];
+      if (vs) {
+        v.restoreState(vs);
+      }
+    }
+
+    for (const m of squadUnits.values()) {
+      const hs = snap.heroes?.[m.id];
+      if (hs) {
+        m.hp = hs.hp;
+        m.dead = hs.dead;
+        m.aiAgent.x = hs.x;
+        m.aiAgent.z = hs.z;
+        m.group.position.set(hs.x, Math.max(WATER_LEVEL, sampleGroundY(hs.x, hs.z)), hs.z);
+        m.group.visible = !m.dead && !m.boardedTransportId;
+      }
+    }
+  };
+
+  const resetCampaignWorld = (freshCovers: DestructibleCoverState[]): void => {
+    for (const tr of trees) {
+      tr.destroyed = false;
+      tr.hp = tr.maxHp;
+      tr.burnFlashTimer = 0;
+      tr.upperBoughs.visible = true;
+      tr.group.scale.set(1, 1, 1);
+      tr.flameGroup.visible = false;
+    }
+
+    for (const rk of rocks) {
+      rk.destroyed = false;
+      rk.hp = rk.maxHp;
+      rk.burnFlashTimer = 0;
+      rk.mesh.visible = true;
+      rk.rubbleMesh.visible = false;
+      rk.flameGroup.visible = false;
+    }
+
+    for (const cov of freshCovers) {
+      syncCoverVisual(cov);
+    }
+
+    for (const bld of buildings) {
+      bld.hp = bld.maxHp;
+      bld.destroyed = false;
+      bld.burnFlashTimer = 0;
+      bld.intactGroup.visible = true;
+      bld.rubbleGroup.visible = false;
+      bld.flameGroup.visible = false;
+    }
+
+    vehicleFleet.resetAllVehicles();
+    skiffSeatController.clearPassengers();
+    ship.seatController.clearPassengers();
+    galleon.seatController.clearPassengers();
+
+    for (const m of squadUnits.values()) {
+      const spec = getCharacterSpec(m.id);
+      const [sx, sz] = spec.waypoints[0];
+      m.hp = m.maxHp;
+      m.dead = false;
+      m.burnFlashTimer = 0;
+      m.boardedTransportId = null;
+      m.seatRole = null;
+      revertMemberToHumanImmediate(m, false);
+      m.aiAgent.x = sx;
+      m.aiAgent.z = sz;
+      m.aiAgent.waypointIdx = 1 % spec.waypoints.length;
+      m.aiAgent.manualOrder = null;
+      m.group.position.set(sx, sampleGroundY(sx, sz), sz);
+      m.group.visible = true;
+    }
+    setSelectedUnitIds([]);
   };
 
   const dispose = () => {
@@ -3722,6 +4570,8 @@ export function buildWinterWorld(
     waterMat,
     torches,
     trees,
+    rocks,
+    buildings,
     covers,
     coverHitProxies,
     squadUnits,
@@ -3750,6 +4600,11 @@ export function buildWinterWorld(
     toggleBoardExitSelected,
     focusUnitById,
     getTacticalTelemetry,
+    applyAnomalyBurnTick,
+    getCampaignStatusSummary,
+    getCampaignWorldSnapshot,
+    restoreCampaignWorldSnapshot,
+    resetCampaignWorld,
     update,
     syncCoverVisual,
     setTorchesLit,

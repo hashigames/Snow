@@ -10,8 +10,11 @@ import {
   Feather,
   Flame,
   Hammer,
+  Layers,
   LogIn,
   LogOut,
+  Maximize2,
+  Minimize2,
   Moon,
   Package,
   Pause,
@@ -20,6 +23,7 @@ import {
   RefreshCw,
   RotateCcw,
   RotateCw,
+  Save,
   Shield,
   ShieldAlert,
   Snowflake,
@@ -36,6 +40,7 @@ import {
   X,
   Zap,
 } from 'lucide-react';
+import { DockablePanel } from './DockablePanel';
 import {
   CAMERA_PRESETS,
   celsiusToFahrenheit,
@@ -60,7 +65,7 @@ import {
   type UnitCommandMode,
 } from '../engine/rtsSelection';
 import type { NpcUtilityState } from '../engine/tacticalAi';
-import type { TacticalTelemetry } from '../engine/worldBuilder';
+import type { AnomalyBurnTickResult, TacticalTelemetry } from '../engine/worldBuilder';
 
 interface GameHudProps {
   gameState: 'title' | 'playing' | 'paused';
@@ -113,6 +118,15 @@ interface GameHudProps {
   onResetMist: () => void;
   onToggleMute: () => void;
   onToggleDock: () => void;
+  zenCollapsedSeq?: { collapsed: boolean; seq: number } | null;
+  zenActive?: boolean;
+  isPlayTestingLevel?: boolean;
+  campaignStatus?: AnomalyBurnTickResult | null;
+  saveStatusText?: string | null;
+  onToggleZenView?: () => void;
+  onOpenLevelEditor?: () => void;
+  onReturnToEditor?: () => void;
+  onSaveCampaign?: () => void;
 }
 
 const WEATHER_ORDER: WeatherKind[] = ['clear', 'snow', 'blizzard', 'rain'];
@@ -221,6 +235,15 @@ export function GameHud({
   onResetMist,
   onToggleMute,
   onToggleDock,
+  zenCollapsedSeq = null,
+  zenActive = false,
+  isPlayTestingLevel = false,
+  campaignStatus = null,
+  saveStatusText = null,
+  onToggleZenView,
+  onOpenLevelEditor,
+  onReturnToEditor,
+  onSaveCampaign,
 }: GameHudProps) {
   const selectionCounts = summarizeSelectionByKind(selectedUnits);
   const hasSelectedBoat = selectedUnits.some((u) => u.canFireBroadside);
@@ -252,6 +275,10 @@ export function GameHud({
   const hasBoardableGroundUnit = selectedUnits.some(
     (u) => u.kind === 'human' && !u.boardedTransportId,
   );
+  const hasSelectedVehicle = selectedUnits.some((u) => u.kind === 'vehicle');
+  const mainBaseHpPct = campaignStatus
+    ? Math.max(0, Math.min(100, Math.round((campaignStatus.mainBaseHp / Math.max(1, campaignStatus.mainBaseMaxHp)) * 100)))
+    : 100;
   const preset = WEATHER_PRESETS[weather];
   const timePreset = TIME_OF_DAY_PRESETS[timeOfDay];
   const tempF = celsiusToFahrenheit(temperatureC);
@@ -266,127 +293,257 @@ export function GameHud({
 
   return (
     <div className="fixed inset-0 pointer-events-none z-10 flex flex-col justify-between">
-      {/* TOP BAR ROW: Top-Left Weather/Temp Label & Top-Right Hashy Games Logo */}
+      {/* TOP BAR ROW: Top-Left Weather/Temp Label & Top-Right Utilities + Hashy Games Logo */}
       <div className="flex items-start justify-between p-4 sm:p-5 gap-4">
         {/* TOP-LEFT: Temperature & Active Weather Conditions Label */}
-        <section
-          aria-label="Current Temperature and Weather Conditions"
-          data-testid="weather-hud"
-          className="pointer-events-auto rounded-lg border border-white/15 bg-[#0d131ce0] px-4 py-3 shadow-xl min-w-[270px] max-w-[390px]"
+        <DockablePanel
+          panelId="weather"
+          title="Weather & Thermal"
+          accentClassName="text-sky-300"
+          forceCollapsedSignal={zenCollapsedSeq}
+          className="min-w-[260px] max-w-[390px]"
+          headerExtra={
+            <span className="font-mono-tabular text-[11px] text-white font-semibold">
+              {temperatureC > 0 ? `+${temperatureC}` : temperatureC}°C
+            </span>
+          }
         >
-          <div className="flex items-center justify-between gap-4">
-            <div className="flex items-center gap-2.5">
-              <ThermometerSnowflake className="w-5 h-5 text-sky-300 shrink-0" />
-              <span
-                data-testid="temperature-readout"
-                className="font-mono-tabular text-2xl sm:text-3xl font-semibold tracking-tight text-white leading-none"
-              >
-                {temperatureC > 0 ? `+${temperatureC}` : temperatureC}°C
-              </span>
-              <span className="font-mono-tabular text-xs text-slate-400">
-                ({tempF}°F)
-              </span>
-            </div>
-            <div className="flex items-center gap-1.5 text-sm font-medium text-sky-100">
-              <WeatherIcon kind={weather} />
-              <span data-testid="weather-condition" className="whitespace-nowrap">
-                {preset.label}
-              </span>
-            </div>
-          </div>
-
-          <div className="mt-2 pt-2 border-t border-white/10 flex flex-wrap items-center gap-2 text-xs text-slate-300 font-mono-tabular">
-            <span>Wind {preset.windSpeedMps.toFixed(0)} m/s</span>
-            <span aria-hidden="true" className="text-slate-500">·</span>
-            <span
-              data-testid="unit-speed-readout"
-              className={
-                speedPct < 65
-                  ? 'text-sky-300 font-semibold'
-                  : speedPct >= 95
-                    ? 'text-amber-300 font-semibold'
-                    : 'text-slate-200 font-semibold'
-              }
-            >
-              Speed {speedPct}%
-            </span>
-            <span aria-hidden="true" className="text-slate-500">·</span>
-            <span
-              data-testid="time-of-day-readout"
-              className="inline-flex items-center gap-1 text-amber-200 font-semibold"
-            >
-              <TimeOfDayIcon tod={timeOfDay} />
-              {timePreset.label}
-            </span>
-          </div>
-        </section>
-
-        {/* TOP-RIGHT: Hashy Games Company Logo + Utility Controls */}
-        <div className="flex items-start gap-2.5 pointer-events-auto">
-          {gameState === 'playing' && (
-            <div className="flex items-center gap-1.5 pt-0.5">
-              <button
-                type="button"
-                data-testid="toggle-assets-hud-btn"
-                onClick={(e) => {
-                  e.currentTarget.blur();
-                  onToggleAssetsDrawer();
-                }}
-                aria-pressed={assetsDrawerOpen}
-                aria-label={assetsDrawerOpen ? 'Collapse R2 asset loader' : 'Expand R2 asset loader'}
-                title={assetsDrawerOpen ? 'Hide R2 Asset List' : 'Show R2 Asset List'}
-                className={`h-10 px-2.5 rounded-lg border border-white/15 flex items-center gap-1.5 text-xs font-medium whitespace-nowrap transition-colors focus-visible:outline-2 focus-visible:outline-sky-400 cursor-pointer ${
-                  assetsDrawerOpen
-                    ? 'bg-sky-700/90 hover:bg-sky-600 text-white'
-                    : 'bg-[#0d131ce0] hover:bg-[#182230] text-slate-200'
-                }`}
-              >
-                <Package className="w-4 h-4 shrink-0" />
-                <span>Assets</span>
-              </button>
-              <button
-                type="button"
-                onClick={(e) => {
-                  e.currentTarget.blur();
-                  onToggleMute();
-                }}
-                aria-label={muted ? 'Unmute audio (M)' : 'Mute audio (M)'}
-                title={muted ? 'Unmute [M]' : 'Mute [M]'}
-                className="w-10 h-10 rounded-lg border border-white/15 bg-[#0d131ce0] hover:bg-[#182230] text-slate-200 flex items-center justify-center transition-colors focus-visible:outline-2 focus-visible:outline-sky-400 cursor-pointer"
-              >
-                {muted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
-              </button>
-              <button
-                type="button"
-                onClick={(e) => {
-                  e.currentTarget.blur();
-                  onPause();
-                }}
-                aria-label="Pause simulation (P)"
-                title="Pause [P]"
-                className="w-10 h-10 rounded-lg border border-white/15 bg-[#0d131ce0] hover:bg-[#182230] text-slate-200 flex items-center justify-center transition-colors focus-visible:outline-2 focus-visible:outline-sky-400 cursor-pointer"
-              >
-                <Pause className="w-4 h-4" />
-              </button>
-            </div>
-          )}
-
-          {/* Company Logo Card: Hashy Games */}
-          <figure
-            data-testid="company-logo"
-            className="rounded-lg border border-white/20 bg-[#222222] p-1.5 shadow-xl flex flex-col items-center shrink-0"
+          <section
+            aria-label="Current Temperature and Weather Conditions"
+            data-testid="weather-hud"
+            className="px-4 py-2.5"
           >
-            <img
-              src="/assets/aistudio/Gemini_Generated_Image_fuhqonfuhqonfuhq_b445dd99.jpg"
-              alt="Hashy Games company logo"
-              referrerPolicy="no-referrer"
-              className="w-24 sm:w-28 h-[72px] sm:h-[84px] object-contain rounded"
-            />
-            <figcaption className="mt-1 text-[11px] font-semibold tracking-wider text-slate-200 whitespace-nowrap">
-              Hashy Games
-            </figcaption>
-          </figure>
-        </div>
+            <div className="flex items-center justify-between gap-4">
+              <div className="flex items-center gap-2.5">
+                <ThermometerSnowflake className="w-5 h-5 text-sky-300 shrink-0" />
+                <span
+                  data-testid="temperature-readout"
+                  className="font-mono-tabular text-2xl sm:text-3xl font-semibold tracking-tight text-white leading-none"
+                >
+                  {temperatureC > 0 ? `+${temperatureC}` : temperatureC}°C
+                </span>
+                <span className="font-mono-tabular text-xs text-slate-400">
+                  ({tempF}°F)
+                </span>
+              </div>
+              <div className="flex items-center gap-1.5 text-sm font-medium text-sky-100">
+                <WeatherIcon kind={weather} />
+                <span data-testid="weather-condition" className="whitespace-nowrap">
+                  {preset.label}
+                </span>
+              </div>
+            </div>
+
+            <div className="mt-2 pt-2 border-t border-white/10 flex flex-wrap items-center gap-2 text-xs text-slate-300 font-mono-tabular">
+              <span>Wind {preset.windSpeedMps.toFixed(0)} m/s</span>
+              <span aria-hidden="true" className="text-slate-500">·</span>
+              <span
+                data-testid="unit-speed-readout"
+                className={
+                  speedPct < 65
+                    ? 'text-sky-300 font-semibold'
+                    : speedPct >= 95
+                      ? 'text-amber-300 font-semibold'
+                      : 'text-slate-200 font-semibold'
+                }
+              >
+                Speed {speedPct}%
+              </span>
+              <span aria-hidden="true" className="text-slate-500">·</span>
+              <span
+                data-testid="time-of-day-readout"
+                className="inline-flex items-center gap-1 text-amber-200 font-semibold"
+              >
+                <TimeOfDayIcon tod={timeOfDay} />
+                {timePreset.label}
+              </span>
+            </div>
+
+            {campaignStatus && (
+              <div className="mt-2 pt-2 border-t border-white/10 flex flex-col gap-1 text-[11px]">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-amber-200 font-semibold whitespace-nowrap">
+                    Main Base Citadel
+                  </span>
+                  <span
+                    data-testid="main-base-hp-readout"
+                    className={`font-mono-tabular font-semibold ${
+                      mainBaseHpPct <= 30 ? 'text-rose-400' : 'text-emerald-300'
+                    }`}
+                  >
+                    {campaignStatus.mainBaseHp}/{campaignStatus.mainBaseMaxHp} HP
+                  </span>
+                </div>
+                <div className="w-full h-1.5 rounded-full bg-slate-800 overflow-hidden">
+                  <div
+                    className={`h-full transition-all ${
+                      mainBaseHpPct <= 30
+                        ? 'bg-rose-500'
+                        : mainBaseHpPct <= 60
+                          ? 'bg-amber-400'
+                          : 'bg-emerald-400'
+                    }`}
+                    style={{ width: `${mainBaseHpPct}%` }}
+                  />
+                </div>
+                <div className="flex items-center justify-between gap-2 text-[10px] text-slate-300 font-mono-tabular">
+                  <span>
+                    Squad Alive: {campaignStatus.aliveHeroCount}/{campaignStatus.totalHeroCount}
+                  </span>
+                  <span>
+                    Outposts:{' '}
+                    {campaignStatus.outposts.filter((o) => !o.isMainBase && !o.destroyed).length}/3
+                  </span>
+                </div>
+              </div>
+            )}
+          </section>
+        </DockablePanel>
+
+        {/* TOP-RIGHT: Hashy Games Company Logo + Utility Controls + Level Editor + Zen View */}
+        <DockablePanel
+          panelId="utilities"
+          title="Studio & System"
+          accentClassName="text-amber-200"
+          forceCollapsedSignal={zenCollapsedSeq}
+          headerExtra={
+            <div className="flex items-center gap-1">
+              {gameState === 'playing' && onOpenLevelEditor && (
+                <button
+                  type="button"
+                  data-testid="open-level-editor-btn"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    e.currentTarget.blur();
+                    onOpenLevelEditor();
+                  }}
+                  title="Open 3D Level Editor Studio"
+                  className="px-1.5 py-0.5 rounded bg-indigo-700/90 hover:bg-indigo-600 text-white inline-flex items-center gap-1 text-[10px] font-semibold whitespace-nowrap cursor-pointer"
+                >
+                  <Layers className="w-3 h-3" />
+                  <span>Level Editor</span>
+                </button>
+              )}
+              {gameState === 'playing' && isPlayTestingLevel && onReturnToEditor && (
+                <button
+                  type="button"
+                  data-testid="return-editor-btn"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    e.currentTarget.blur();
+                    onReturnToEditor();
+                  }}
+                  title="Return to Level Editor Studio"
+                  className="px-1.5 py-0.5 rounded bg-emerald-700/90 hover:bg-emerald-600 text-white text-[10px] font-semibold whitespace-nowrap cursor-pointer"
+                >
+                  Back to Editor
+                </button>
+              )}
+              {gameState === 'playing' && onToggleZenView && (
+                <button
+                  type="button"
+                  data-testid="toggle-zen-view-btn"
+                  aria-pressed={zenActive}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    e.currentTarget.blur();
+                    onToggleZenView();
+                  }}
+                  title="Minimize or Restore all HUD panels [Z]"
+                  className={`px-1.5 py-0.5 rounded inline-flex items-center gap-0.5 text-[10px] font-semibold whitespace-nowrap cursor-pointer ${
+                    zenActive
+                      ? 'bg-amber-600 text-slate-950'
+                      : 'bg-white/10 hover:bg-white/20 text-slate-200'
+                  }`}
+                >
+                  {zenActive ? <Maximize2 className="w-2.5 h-2.5" /> : <Minimize2 className="w-2.5 h-2.5" />}
+                  <span>Zen [Z]</span>
+                </button>
+              )}
+            </div>
+          }
+        >
+          <div className="flex items-start gap-2.5 p-2">
+            {gameState === 'playing' && (
+              <div className="flex items-center gap-1.5 pt-0.5">
+                {onSaveCampaign && (
+                  <button
+                    type="button"
+                    data-testid="save-campaign-btn"
+                    onClick={(e) => {
+                      e.currentTarget.blur();
+                      onSaveCampaign();
+                    }}
+                    title={saveStatusText ?? 'Save campaign state to browser storage'}
+                    className="h-9 px-2.5 rounded-lg border border-emerald-400/35 bg-emerald-800/80 hover:bg-emerald-700 text-white flex items-center gap-1.5 text-xs font-medium whitespace-nowrap transition-colors focus-visible:outline-2 focus-visible:outline-emerald-300 cursor-pointer"
+                  >
+                    <Save className="w-3.5 h-3.5 shrink-0" />
+                    <span>{saveStatusText ? 'Saved' : 'Save'}</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  data-testid="toggle-assets-hud-btn"
+                  onClick={(e) => {
+                    e.currentTarget.blur();
+                    onToggleAssetsDrawer();
+                  }}
+                  aria-pressed={assetsDrawerOpen}
+                  aria-label={assetsDrawerOpen ? 'Collapse R2 asset loader' : 'Expand R2 asset loader'}
+                  title={assetsDrawerOpen ? 'Hide R2 Asset List' : 'Show R2 Asset List'}
+                  className={`h-9 px-2.5 rounded-lg border border-white/15 flex items-center gap-1.5 text-xs font-medium whitespace-nowrap transition-colors focus-visible:outline-2 focus-visible:outline-sky-400 cursor-pointer ${
+                    assetsDrawerOpen
+                      ? 'bg-sky-700/90 hover:bg-sky-600 text-white'
+                      : 'bg-[#0d131ce0] hover:bg-[#182230] text-slate-200'
+                  }`}
+                >
+                  <Package className="w-4 h-4 shrink-0" />
+                  <span>Assets</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.currentTarget.blur();
+                    onToggleMute();
+                  }}
+                  aria-label={muted ? 'Unmute audio (M)' : 'Mute audio (M)'}
+                  title={muted ? 'Unmute [M]' : 'Mute [M]'}
+                  className="w-9 h-9 rounded-lg border border-white/15 bg-[#0d131ce0] hover:bg-[#182230] text-slate-200 flex items-center justify-center transition-colors focus-visible:outline-2 focus-visible:outline-sky-400 cursor-pointer"
+                >
+                  {muted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
+                </button>
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.currentTarget.blur();
+                    onPause();
+                  }}
+                  aria-label="Pause simulation (P)"
+                  title="Pause [P]"
+                  className="w-9 h-9 rounded-lg border border-white/15 bg-[#0d131ce0] hover:bg-[#182230] text-slate-200 flex items-center justify-center transition-colors focus-visible:outline-2 focus-visible:outline-sky-400 cursor-pointer"
+                >
+                  <Pause className="w-4 h-4" />
+                </button>
+              </div>
+            )}
+
+            {/* Company Logo Card: Hashy Games */}
+            <figure
+              data-testid="company-logo"
+              className="rounded-lg border border-white/20 bg-[#222222] p-1.5 shadow-xl flex flex-col items-center shrink-0"
+            >
+              <img
+                src="/assets/aistudio/Gemini_Generated_Image_fuhqonfuhqonfuhq_b445dd99.jpg"
+                alt="Hashy Games company logo"
+                referrerPolicy="no-referrer"
+                className="w-20 sm:w-24 h-[60px] sm:h-[72px] object-contain rounded"
+              />
+              <figcaption className="mt-1 text-[11px] font-semibold tracking-wider text-slate-200 whitespace-nowrap">
+                Hashy Games
+              </figcaption>
+            </figure>
+          </div>
+        </DockablePanel>
       </div>
 
       {/* TITLE OVERLAY (when in 'title' state) */}
@@ -433,7 +590,7 @@ export function GameHud({
           </div>
 
           <p className="mx-auto px-4 py-1.5 rounded-md bg-[#0b1119cc] border border-white/10 text-center text-xs sm:text-sm text-slate-100">
-            Left-Click / Drag Box Select · Right-Click Move/Sail · G Transform · E Board/Exit (Max 3) · F Cannons
+            Left-Click / Drag Box Select · Right-Click Move/Sail · G Transform · E Doors/Board (2/5 Seats) · F Cannons
           </p>
         </div>
       )}
@@ -442,11 +599,18 @@ export function GameHud({
       {gameState === 'playing' && (
         <div className="flex flex-col items-center pb-4 px-3 pointer-events-none">
           {selectedUnits.length > 0 && (
-            <section
-              aria-label="Selected Units Command Bar"
-              data-testid="rts-selection-bar"
-              className="pointer-events-auto mb-2 w-full max-w-[1260px] rounded-xl border border-cyan-400/40 bg-[#0b1522ee] px-3 py-2 shadow-2xl flex flex-col gap-1.5"
+            <DockablePanel
+              panelId="rts-selection"
+              title={`Selected Units (${selectedUnits.length})`}
+              accentClassName="text-cyan-300"
+              forceCollapsedSignal={zenCollapsedSeq}
+              className="mb-2 w-full max-w-[1260px] border-cyan-400/40"
             >
+              <section
+                aria-label="Selected Units Command Bar"
+                data-testid="rts-selection-bar"
+                className="px-3 py-2 flex flex-col gap-1.5"
+              >
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex flex-wrap items-center gap-2 text-xs">
                   <span
@@ -496,11 +660,11 @@ export function GameHud({
                       <span>{singleTransformTarget}</span>
                     </button>
                   )}
-                  {(hasEmbarkedOrOccupied || hasBoardableGroundUnit) && (
+                  {(hasEmbarkedOrOccupied || hasBoardableGroundUnit || hasSelectedVehicle) && (
                     <button
                       type="button"
                       data-testid="rts-cmd-board"
-                      title="Board nearest vehicle/boat (max 3) or disembark [E]"
+                      title="Board nearest vehicle/boat (2 small / 5 big), disembark, or open doors/hatches [E]"
                       onClick={(e) => {
                         e.currentTarget.blur();
                         onToggleBoard();
@@ -512,7 +676,13 @@ export function GameHud({
                       ) : (
                         <LogIn className="w-3 h-3" />
                       )}
-                      <span>{hasEmbarkedOrOccupied ? 'Exit [E]' : 'Board [E]'}</span>
+                      <span>
+                        {hasEmbarkedOrOccupied
+                          ? 'Exit [E]'
+                          : hasBoardableGroundUnit
+                            ? 'Board [E]'
+                            : 'Doors/Hatch [E]'}
+                      </span>
                     </button>
                   )}
                   <button
@@ -653,7 +823,7 @@ export function GameHud({
                     )}
                     {u.boardedTransportId && u.seatRole && (
                       <span className="text-[10px] text-amber-200 font-semibold">
-                        · {u.seatRole === 'driver' ? 'Driver' : 'Copilot'}
+                        · {u.seatRole === 'driver' ? 'Pilot' : u.seatRole === 'copilot' ? 'Copilot' : 'Watcher'}
                       </span>
                     )}
                     {typeof u.maxSeats === 'number' && (
@@ -677,7 +847,8 @@ export function GameHud({
                   </span>
                 )}
               </div>
-            </section>
+              </section>
+            </DockablePanel>
           )}
 
           <button
@@ -703,10 +874,17 @@ export function GameHud({
           </button>
 
           {dockOpen && (
-            <div
-              data-testid="control-dock"
-              className="pointer-events-auto w-full max-w-[1260px] rounded-xl border border-white/15 bg-[#0d131ceb] px-3 py-2 shadow-2xl flex flex-col gap-1.5"
+            <DockablePanel
+              panelId="control-dock"
+              title="Tactical Command Dock"
+              accentClassName="text-sky-300"
+              forceCollapsedSignal={zenCollapsedSeq}
+              className="w-full max-w-[1260px]"
             >
+              <div
+                data-testid="control-dock"
+                className="px-3 py-2 flex flex-col gap-1.5"
+              >
               {/* ROW 1: Camera System (Rotational & Fixed) */}
               <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-white/10">
                 <div className="flex flex-wrap items-center gap-1.5">
@@ -1107,9 +1285,10 @@ export function GameHud({
                     Squad: {loadedCharacterIds.length}/{R2_CHARACTER_SPECS.length} Ready
                   </span>
                 </div>
-                <div>Left-Click/Drag Box Select · Right-Click Move/Sail · G Transform · E Board/Exit (Max 3) · F Cannons</div>
+                <div>Left-Click/Drag Box Select · Right-Click Move/Sail · G Transform · E Doors/Board (2/5 Seats) · F Cannons</div>
               </div>
-            </div>
+              </div>
+            </DockablePanel>
           )}
         </div>
       )}

@@ -1094,7 +1094,9 @@ export function buildShipOfTheLine(
     [
       { role: 'driver', localPos: [0, 1.56, -4.22], localYaw: 0, pose: 'driver' },
       { role: 'copilot', localPos: [-0.72, 1.56, -3.55], localYaw: 0.14, pose: 'copilot' },
-      { role: 'passenger', localPos: [0.72, 1.56, -3.55], localYaw: -0.14, pose: 'copilot' },
+      { role: 'watcher', localPos: [0.72, 1.56, -3.55], localYaw: -0.14, pose: 'watcher' },
+      { role: 'watcher', localPos: [-0.78, 1.24, 1.4], localYaw: 0.35, pose: 'watcher' },
+      { role: 'watcher', localPos: [0.78, 1.24, 1.4], localYaw: -0.35, pose: 'watcher' },
     ],
     gradientMap,
     mistUniforms,
@@ -1937,7 +1939,9 @@ export function buildFrostholdGalleon(
     [
       { role: 'driver', localPos: [0, 1.78, -3.45], localYaw: 0, pose: 'driver' },
       { role: 'copilot', localPos: [-0.66, 2.08, -4.15], localYaw: 0.16, pose: 'copilot' },
-      { role: 'passenger', localPos: [0.76, 1.24, 1.1], localYaw: -0.12, pose: 'copilot' },
+      { role: 'watcher', localPos: [0.66, 2.08, -4.15], localYaw: -0.16, pose: 'watcher' },
+      { role: 'watcher', localPos: [-0.76, 1.24, 1.1], localYaw: 0.25, pose: 'watcher' },
+      { role: 'watcher', localPos: [0.76, 1.24, 1.1], localYaw: -0.25, pose: 'watcher' },
     ],
     gradientMap,
     mistUniforms,

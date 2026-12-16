@@ -11,6 +11,8 @@ import {
   findNearestAvailableTransport,
   getAnimalSpeciesLabel,
   getCharacterAnimalSpecies,
+  MAX_BIG_VEHICLE_SEATS,
+  MAX_SMALL_VEHICLE_SEATS,
   MAX_VEHICLE_SEATS,
   mergeMarqueeSelection,
   normalizeMarqueeRect,
@@ -118,24 +120,26 @@ test('character shapeshift mappings assign White Wolf, Purple Wolf, Flying Black
   assert.equal(getAnimalSpeciesLabel('dolphin'), 'Dolphin');
 });
 
-test('findNearestAvailableTransport respects MAX_VEHICLE_SEATS = 3 and picks closest non-full vehicle, boat, or robot', () => {
-  assert.equal(MAX_VEHICLE_SEATS, 3);
+test('findNearestAvailableTransport respects 2-seat small and 5-seat big vehicle capacities', () => {
+  assert.equal(MAX_SMALL_VEHICLE_SEATS, 2);
+  assert.equal(MAX_BIG_VEHICLE_SEATS, 5);
+  assert.equal(MAX_VEHICLE_SEATS, 5);
   const transports = [
-    { id: 'full-rig', kind: 'vehicle' as const, x: 2, z: 2, occupiedSeats: 3, maxSeats: 3 },
-    { id: 'open-buggy', kind: 'vehicle' as const, x: 10, z: 0, occupiedSeats: 1, maxSeats: 3 },
-    { id: 'future-mech', kind: 'robot' as const, x: 6, z: 0, occupiedSeats: 2, maxSeats: 3 },
-    { id: 'boat-skiff', kind: 'boat' as const, x: 24, z: 6, occupiedSeats: 0, maxSeats: 3 },
+    { id: 'small-buggy', kind: 'vehicle' as const, x: 2, z: 2, occupiedSeats: 2, maxSeats: MAX_SMALL_VEHICLE_SEATS },
+    { id: 'big-rig', kind: 'vehicle' as const, x: 10, z: 0, occupiedSeats: 3, maxSeats: MAX_BIG_VEHICLE_SEATS },
+    { id: 'future-mech', kind: 'robot' as const, x: 6, z: 0, occupiedSeats: 4, maxSeats: MAX_BIG_VEHICLE_SEATS },
+    { id: 'boat-skiff', kind: 'boat' as const, x: 24, z: 6, occupiedSeats: 0, maxSeats: MAX_SMALL_VEHICLE_SEATS },
   ];
 
   const chosen = findNearestAvailableTransport(0, 0, transports);
   assert.equal(chosen?.id, 'future-mech');
 
-  transports[2].occupiedSeats = 3;
+  transports[2].occupiedSeats = 5;
   const secondChoice = findNearestAvailableTransport(0, 0, transports);
-  assert.equal(secondChoice?.id, 'open-buggy');
+  assert.equal(secondChoice?.id, 'big-rig');
 
-  transports[1].occupiedSeats = 3;
-  transports[3].occupiedSeats = 3;
+  transports[1].occupiedSeats = 5;
+  transports[3].occupiedSeats = 2;
   assert.equal(findNearestAvailableTransport(0, 0, transports), null);
 });
 

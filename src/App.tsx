@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { AlertTriangle, Crosshair, Hammer, Package, Radio, Swords, X } from 'lucide-react';
+import { AlertTriangle, Crosshair, Flame, Hammer, Package, Radio, RotateCcw, Skull, Swords, X } from 'lucide-react';
+import { DockablePanel } from './components/DockablePanel';
 import { GameHud } from './components/GameHud';
+import { LevelEditorHUD } from './components/LevelEditorHUD';
 import { LoadingStatusOverlay } from './components/LoadingStatusOverlay';
 import { StormTransitionOverlay, UIBattleHUD } from './components/UIBattleHUD';
 import { WorldCanvas, type WorldHandle } from './components/WorldCanvas';
@@ -23,6 +25,27 @@ import {
   type SirenSnapshot,
 } from './engine/SirenManager';
 import {
+  clearCampaignSave,
+  loadCampaignSave,
+  saveCampaignState,
+  type CampaignSaveData,
+} from './engine/campaignStorage';
+import {
+  cloneLevelDocument,
+  createEmptyLevelDocument,
+  deleteLevelSlotFromBrowser,
+  listSavedLevelSlots,
+  parseLevelDocumentJson,
+  saveLevelSlotToBrowser,
+  serializeLevelDocument,
+} from './engine/levelEditorStorage';
+import type {
+  EditorGizmoMode,
+  EditorTelemetryReport,
+  LevelDesignDocument,
+  LevelEntityRecord,
+} from './engine/levelEditorTypes';
+import {
   createInitialAssetProgressItems,
   type AssetProgressItem,
   type CharacterId,
@@ -42,7 +65,7 @@ import {
   type WeatherKind,
 } from './engine/simulation';
 import type { SelectableUnitKind, SelectableUnitSummary } from './engine/rtsSelection';
-import type { TacticalTelemetry } from './engine/worldBuilder';
+import type { AnomalyBurnTickResult, TacticalTelemetry } from './engine/worldBuilder';
 
 function getInitialGameState(): 'title' | 'playing' {
   if (typeof window !== 'undefined') {
@@ -54,21 +77,36 @@ function getInitialGameState(): 'title' | 'playing' {
   return 'title';
 }
 
+function hydrateInitialCovers(saved: CampaignSaveData | null): DestructibleCoverState[] {
+  const base = createInitialCoverStates();
+  if (!saved?.world?.covers) return base;
+  return base.map((c) => {
+    const match = saved.world.covers.find((sc) => sc.id === c.id);
+    if (!match) return c;
+    return { ...c, hp: match.hp, status: match.status };
+  });
+}
+
 export default function App() {
   const worldRef = useRef<WorldHandle | null>(null);
+  const [initialSave] = useState<CampaignSaveData | null>(() => loadCampaignSave());
 
   const [gameState, setGameState] = useState<'title' | 'playing' | 'paused'>(getInitialGameState);
-  const [weather, setWeather] = useState<WeatherKind>('snow');
-  const [timeOfDay, setTimeOfDay] = useState<TimeOfDayKind>('afternoon');
-  const [autoCycleTime, setAutoCycleTime] = useState<boolean>(false);
-  const [temperatureC, setTemperatureC] = useState<number>(WEATHER_PRESETS.snow.baseTempC);
-  const [autoCycleWeather, setAutoCycleWeather] = useState<boolean>(false);
+  const [weather, setWeather] = useState<WeatherKind>(() => initialSave?.weather ?? 'snow');
+  const [timeOfDay, setTimeOfDay] = useState<TimeOfDayKind>(() => initialSave?.timeOfDay ?? 'afternoon');
+  const [autoCycleTime, setAutoCycleTime] = useState<boolean>(() => initialSave?.autoCycleTime ?? false);
+  const [temperatureC, setTemperatureC] = useState<number>(
+    () => initialSave?.temperatureC ?? WEATHER_PRESETS.snow.baseTempC,
+  );
+  const [autoCycleWeather, setAutoCycleWeather] = useState<boolean>(
+    () => initialSave?.autoCycleWeather ?? false,
+  );
   const [cameraMode, setCameraMode] = useState<CameraModeId>('free-orbit');
   const [unitSpeedMult, setUnitSpeedMult] = useState<number>(0.8);
-  const [covers, setCovers] = useState<DestructibleCoverState[]>(() => createInitialCoverStates());
+  const [covers, setCovers] = useState<DestructibleCoverState[]>(() => hydrateInitialCovers(initialSave));
   const [lastHitCoverLabel, setLastHitCoverLabel] = useState<string | null>(null);
-  const [torchesLit, setTorchesLit] = useState<boolean>(true);
-  const [mistEnabled, setMistEnabled] = useState<boolean>(true);
+  const [torchesLit, setTorchesLit] = useState<boolean>(() => initialSave?.torchesLit ?? true);
+  const [mistEnabled, setMistEnabled] = useState<boolean>(() => initialSave?.mistEnabled ?? true);
   const [discoveredPercent, setDiscoveredPercent] = useState<number>(3);
   const [muted, setMuted] = useState<boolean>(false);
   const [dockOpen, setDockOpen] = useState<boolean>(true);
@@ -93,7 +131,7 @@ export default function App() {
     active: false,
     countdownSec: SIREN_CYCLE_SECONDS,
     darknessFactor: 0,
-    cycleCount: 0,
+    cycleCount: initialSave?.sirenCycleCount ?? 0,
     anomaly: null,
     defenseCount: 12,
     illuminatedCount: 3,
@@ -102,9 +140,40 @@ export default function App() {
   const [fortifyOpen, setFortifyOpen] = useState<boolean>(false);
   const [inventoryOpen, setInventoryOpen] = useState<boolean>(false);
   const [placingPropKind, setPlacingPropKind] = useState<OutpostPropKind | null>(null);
-  const [inventory, setInventory] = useState<SalvageInventory>(INITIAL_SALVAGE_INVENTORY);
+  const [inventory, setInventory] = useState<SalvageInventory>(
+    () => initialSave?.inventory ?? INITIAL_SALVAGE_INVENTORY,
+  );
   const [battleSnapshot, setBattleSnapshot] = useState<BattleUiSnapshot | null>(null);
+  const [campaignStatus, setCampaignStatus] = useState<AnomalyBurnTickResult | null>(null);
+  const [gameOverReason, setGameOverReason] = useState<'main-base-destroyed' | 'all-heroes-dead' | null>(null);
+  const [saveStatusText, setSaveStatusText] = useState<string | null>(null);
+  const saveToastTimerRef = useRef<number | null>(null);
   const transitionTimerRef = useRef<number | null>(null);
+
+  // Zen View (collapse/restore all dockable HUD panels via [Z])
+  const [zenActive, setZenActive] = useState<boolean>(false);
+  const [zenCollapsedSeq, setZenCollapsedSeq] = useState<{ collapsed: boolean; seq: number } | null>(
+    null,
+  );
+
+  // 4-Panel Level Editor Studio State
+  const [levelDoc, setLevelDoc] = useState<LevelDesignDocument>(() => createEmptyLevelDocument());
+  const [savedSlots, setSavedSlots] = useState<LevelDesignDocument[]>(() => listSavedLevelSlots());
+  const [selectedEditorEntityId, setSelectedEditorEntityId] = useState<string | null>(null);
+  const [armedTemplateId, setArmedTemplateId] = useState<string | null>(null);
+  const [gizmoMode, setGizmoMode] = useState<EditorGizmoMode>('translate');
+  const [editorTelemetry, setEditorTelemetry] = useState<EditorTelemetryReport>({
+    entityCount: 0,
+    spawnFlagCount: 0,
+    statuses: {},
+    spawnedRuntimeCount: 0,
+    activeFiresCount: 0,
+    recentEventText: null,
+    scrapBonusDelta: 0,
+    coreBonusDelta: 0,
+  });
+  const [isPlayTestingLevel, setIsPlayTestingLevel] = useState<boolean>(false);
+  const prePlayTestSnapshotRef = useRef<LevelDesignDocument | null>(null);
 
   // Sync document.body.dataset.state & mode for deterministic observability
   useEffect(() => {
@@ -117,7 +186,100 @@ export default function App() {
       if (transitionTimerRef.current !== null) {
         window.clearTimeout(transitionTimerRef.current);
       }
+      if (saveToastTimerRef.current !== null) {
+        window.clearTimeout(saveToastTimerRef.current);
+      }
     };
+  }, []);
+
+  const persistCampaignNow = useCallback(
+    (showToast: boolean) => {
+      const worldSnap = worldRef.current?.getCampaignSnapshot();
+      if (!worldSnap) return;
+      saveCampaignState({
+        version: 2,
+        savedAt: new Date().toISOString(),
+        weather,
+        timeOfDay,
+        temperatureC,
+        torchesLit,
+        mistEnabled,
+        autoCycleWeather,
+        autoCycleTime,
+        sirenCycleCount: worldRef.current?.getSirenCycleCount() ?? sirenSnapshot.cycleCount,
+        inventory,
+        world: worldSnap,
+      });
+      if (showToast) {
+        setSaveStatusText('Saved to browser database');
+        if (saveToastTimerRef.current !== null) {
+          window.clearTimeout(saveToastTimerRef.current);
+        }
+        saveToastTimerRef.current = window.setTimeout(() => {
+          setSaveStatusText(null);
+          saveToastTimerRef.current = null;
+        }, 2000);
+      }
+    },
+    [
+      autoCycleTime,
+      autoCycleWeather,
+      inventory,
+      mistEnabled,
+      sirenSnapshot.cycleCount,
+      temperatureC,
+      timeOfDay,
+      torchesLit,
+      weather,
+    ],
+  );
+
+  // Periodic background auto-save to browser localStorage database every 8s while playing
+  useEffect(() => {
+    if (gameState !== 'playing' || gameMode !== 'MODE_RTS') return;
+    const timer = window.setInterval(() => {
+      persistCampaignNow(false);
+    }, 8000);
+    return () => window.clearInterval(timer);
+  }, [gameMode, gameState, persistCampaignNow]);
+
+  const handleCoversBatchSync = useCallback((updated: DestructibleCoverState[]) => {
+    if (updated.length === 0) return;
+    const map = new Map(updated.map((c) => [c.id, c]));
+    setCovers((prev) => prev.map((c) => map.get(c.id) ?? c));
+  }, []);
+
+  const handleGameOver = useCallback(
+    (reason: 'main-base-destroyed' | 'all-heroes-dead') => {
+      if (gameMode === 'MODE_GAME_OVER') return;
+      setPlacingPropKind(null);
+      setFortifyOpen(false);
+      setInventoryOpen(false);
+      setGameOverReason(reason);
+      setGameMode('MODE_GAME_OVER');
+      persistCampaignNow(false);
+    },
+    [gameMode, persistCampaignNow],
+  );
+
+  const handleRestartCampaign = useCallback(() => {
+    clearCampaignSave();
+    const fresh = createInitialCoverStates();
+    setCovers(fresh);
+    setInventory(INITIAL_SALVAGE_INVENTORY);
+    setWeather('snow');
+    setTimeOfDay('afternoon');
+    setTemperatureC(WEATHER_PRESETS.snow.baseTempC);
+    setAutoCycleWeather(false);
+    setAutoCycleTime(false);
+    setTorchesLit(true);
+    setMistEnabled(true);
+    setLastHitCoverLabel(null);
+    setSelectedUnits([]);
+    setGameOverReason(null);
+    worldRef.current?.resetCampaignWorld(fresh);
+    setGameMode('MODE_RTS');
+    setGameState('playing');
   }, []);
 
   const handleTriggerSiren = useCallback(
@@ -200,8 +362,9 @@ export default function App() {
       setBattleSnapshot(null);
       setGameMode('MODE_RTS');
       transitionTimerRef.current = null;
+      window.setTimeout(() => persistCampaignNow(false), 120);
     }, 900);
-  }, [battleSnapshot, gameMode]);
+  }, [battleSnapshot, gameMode, persistCampaignNow]);
 
   const handleDefensePlaced = useCallback((kind: OutpostPropKind) => {
     const item = OUTPOST_PROP_CATALOG.find((c) => c.kind === kind);
@@ -422,10 +585,198 @@ export default function App() {
     setGameState('playing');
   }, []);
 
-  // Global keyboard shortcuts (Enter/Space on Title, 1-6 cameras, H dock toggle, M mute, P/Esc pause)
+  const handleToggleZenView = useCallback(() => {
+    setZenActive((prev) => {
+      const next = !prev;
+      setZenCollapsedSeq((cur) => ({ collapsed: next, seq: (cur?.seq ?? 0) + 1 }));
+      return next;
+    });
+  }, []);
+
+  const handleOpenLevelEditor = useCallback(() => {
+    setPlacingPropKind(null);
+    setFortifyOpen(false);
+    setInventoryOpen(false);
+    setIsPlayTestingLevel(false);
+    const snap = prePlayTestSnapshotRef.current;
+    if (snap) {
+      const restored = cloneLevelDocument(snap);
+      setLevelDoc(restored);
+      worldRef.current?.editorLoadDocument(restored);
+      prePlayTestSnapshotRef.current = null;
+    } else {
+      worldRef.current?.editorLoadDocument(levelDoc);
+    }
+    setGameMode('MODE_EDITOR');
+    const camSpec = CAMERA_PRESETS.find((c) => c.id === cameraMode);
+    if (camSpec && camSpec.kind === 'fixed') {
+      setCameraMode('free-orbit');
+      worldRef.current?.selectCamera('free-orbit');
+    }
+  }, [cameraMode, levelDoc]);
+
+  const handleExitEditor = useCallback(() => {
+    setArmedTemplateId(null);
+    setIsPlayTestingLevel(false);
+    setGameMode('MODE_RTS');
+  }, []);
+
+  const handleStartPlayTest = useCallback(() => {
+    prePlayTestSnapshotRef.current = cloneLevelDocument(levelDoc);
+    setArmedTemplateId(null);
+    setIsPlayTestingLevel(true);
+    setGameMode('MODE_RTS');
+    worldRef.current?.editorApplyPlayTestSpawns();
+  }, [levelDoc]);
+
+  const handleEditorUpsertInDoc = useCallback((rec: LevelEntityRecord) => {
+    setLevelDoc((prev) => {
+      const exists = prev.entities.some((e) => e.id === rec.id);
+      return {
+        ...prev,
+        updatedAt: new Date().toISOString(),
+        entities: exists
+          ? prev.entities.map((e) => (e.id === rec.id ? rec : e))
+          : [...prev.entities, rec],
+      };
+    });
+  }, []);
+
+  const handleEditorSelectEntity = useCallback((id: string | null) => {
+    setSelectedEditorEntityId(id);
+    worldRef.current?.editorSelectEntity(id);
+  }, []);
+
+  const handleEditorPlaceEntity = useCallback(
+    (rec: LevelEntityRecord) => {
+      handleEditorUpsertInDoc(rec);
+      setSelectedEditorEntityId(rec.id);
+    },
+    [handleEditorUpsertInDoc],
+  );
+
+  const handleEditorDropNow = useCallback(
+    (templateId: string) => {
+      const placed = worldRef.current?.editorSpawnTemplateAtFocus(templateId);
+      if (placed) {
+        handleEditorUpsertInDoc(placed);
+        setSelectedEditorEntityId(placed.id);
+      }
+    },
+    [handleEditorUpsertInDoc],
+  );
+
+  const handleEditorUpdateEntity = useCallback(
+    (updated: LevelEntityRecord) => {
+      handleEditorUpsertInDoc(updated);
+      worldRef.current?.editorUpsertEntity(updated);
+    },
+    [handleEditorUpsertInDoc],
+  );
+
+  const handleEditorDuplicate = useCallback(
+    (id: string) => {
+      const copy = worldRef.current?.editorDuplicateEntity(id);
+      if (copy) {
+        handleEditorUpsertInDoc(copy);
+        setSelectedEditorEntityId(copy.id);
+      }
+    },
+    [handleEditorUpsertInDoc],
+  );
+
+  const handleEditorDelete = useCallback((id: string) => {
+    worldRef.current?.editorDeleteEntity(id);
+    setLevelDoc((prev) => ({
+      ...prev,
+      updatedAt: new Date().toISOString(),
+      entities: prev.entities.filter((e) => e.id !== id),
+    }));
+    setSelectedEditorEntityId((cur) => (cur === id ? null : cur));
+  }, []);
+
+  const handleEditorSetGizmoMode = useCallback((mode: EditorGizmoMode) => {
+    setGizmoMode(mode);
+    worldRef.current?.editorSetGizmoMode(mode);
+  }, []);
+
+  const handleEditorLoadR2 = useCallback(
+    (id: string, url: string) => {
+      setLevelDoc((prev) => ({
+        ...prev,
+        updatedAt: new Date().toISOString(),
+        entities: prev.entities.map((e) => (e.id === id ? { ...e, r2ModelUrl: url } : e)),
+      }));
+      worldRef.current?.editorLoadR2Mesh(id, url);
+    },
+    [],
+  );
+
+  const handleEditorSaveSlot = useCallback(() => {
+    const nextSlots = saveLevelSlotToBrowser(levelDoc);
+    setSavedSlots(nextSlots);
+  }, [levelDoc]);
+
+  const handleEditorLoadSlot = useCallback((slot: LevelDesignDocument) => {
+    const cloned = cloneLevelDocument(slot);
+    setLevelDoc(cloned);
+    setSelectedEditorEntityId(cloned.entities[0]?.id ?? null);
+    worldRef.current?.editorLoadDocument(cloned);
+  }, []);
+
+  const handleEditorDeleteSlot = useCallback((id: string) => {
+    setSavedSlots(deleteLevelSlotFromBrowser(id));
+  }, []);
+
+  const handleEditorExportJson = useCallback(() => {
+    const json = serializeLevelDocument(levelDoc);
+    const blob = new Blob([json], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    const slug = levelDoc.name.toLowerCase().replace(/[^a-z0-9]+/g, '-') || 'frosthold-level';
+    a.download = `${slug}.json`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+  }, [levelDoc]);
+
+  const handleEditorImportJson = useCallback((raw: string): { ok: boolean; error?: string } => {
+    const res = parseLevelDocumentJson(raw);
+    if (!res.ok || !res.doc) {
+      return { ok: false, error: res.ok ? 'Invalid level JSON.' : res.error };
+    }
+    setLevelDoc(res.doc);
+    setSelectedEditorEntityId(res.doc.entities[0]?.id ?? null);
+    worldRef.current?.editorLoadDocument(res.doc);
+    return { ok: true };
+  }, []);
+
+  const handleEditorResetDocument = useCallback(() => {
+    const fresh = createEmptyLevelDocument(levelDoc.name);
+    setLevelDoc(fresh);
+    setSelectedEditorEntityId(null);
+    worldRef.current?.editorLoadDocument(fresh);
+  }, [levelDoc.name]);
+
+  const handleEditorResourceBonus = useCallback((scrapDelta: number, coresDelta: number) => {
+    if (scrapDelta === 0 && coresDelta === 0) return;
+    setInventory((prev) => ({
+      ...prev,
+      scrap: prev.scrap + scrapDelta,
+      mutagenCores: prev.mutagenCores + coresDelta,
+    }));
+  }, []);
+
+  // Global keyboard shortcuts (Enter/Space on Title, 1-9 cameras, H dock, Z zen view, M mute, P/Esc pause)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.target instanceof HTMLInputElement && e.target.type === 'range') {
+      if (
+        e.target instanceof HTMLInputElement ||
+        e.target instanceof HTMLTextAreaElement ||
+        e.target instanceof HTMLSelectElement
+      ) {
         return;
       }
 
@@ -433,6 +784,22 @@ export default function App() {
         if (e.code === 'Enter' || e.code === 'Space') {
           e.preventDefault();
           handleStartWorld();
+        }
+        return;
+      }
+
+      if (e.code === 'KeyZ' && !e.repeat && (gameMode === 'MODE_RTS' || gameMode === 'MODE_EDITOR')) {
+        handleToggleZenView();
+        return;
+      }
+
+      if (gameMode === 'MODE_EDITOR') {
+        if (e.code === 'Escape' && armedTemplateId) {
+          e.preventDefault();
+          setArmedTemplateId(null);
+        } else if ((e.code === 'Delete' || e.code === 'Backspace') && selectedEditorEntityId) {
+          e.preventDefault();
+          handleEditorDelete(selectedEditorEntityId);
         }
         return;
       }
@@ -494,16 +861,20 @@ export default function App() {
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
+    armedTemplateId,
     gameMode,
     gameState,
     handleClearSelection,
+    handleEditorDelete,
     handleFireCannons,
     handleSelectCamera,
     handleStartWorld,
     handleToggleBoard,
     handleToggleMute,
     handleToggleTransform,
+    handleToggleZenView,
     placingPropKind,
+    selectedEditorEntityId,
   ]);
 
   return (
@@ -513,6 +884,7 @@ export default function App() {
         gameState={gameState}
         gameMode={gameMode}
         placingPropKind={placingPropKind}
+        armedTemplateId={armedTemplateId}
         weather={weather}
         timeOfDay={timeOfDay}
         temperatureC={temperatureC}
@@ -520,8 +892,11 @@ export default function App() {
         mistEnabled={mistEnabled}
         squadStance={squadStance}
         covers={covers}
+        initialCampaignWorld={initialSave?.world ?? null}
+        initialSirenCycleCount={initialSave?.sirenCycleCount ?? 0}
         onCoverClick={strikeCoverById}
         onCoverDamage={damageCoverById}
+        onCoversBatchSync={handleCoversBatchSync}
         onUnitSpeedReport={setUnitSpeedMult}
         onDiscoveryReport={setDiscoveredPercent}
         onTacticalReport={setTacticalTelemetry}
@@ -534,36 +909,53 @@ export default function App() {
         onAnomalyIntercept={handleBeginBattleTransition}
         onBattleReport={setBattleSnapshot}
         onDefensePlaced={handleDefensePlaced}
+        onCampaignStatusChange={setCampaignStatus}
+        onGameOver={handleGameOver}
+        onEditorSelectEntity={handleEditorSelectEntity}
+        onEditorPlaceEntity={handleEditorPlaceEntity}
+        onEditorTransformEntity={handleEditorUpsertInDoc}
+        onEditorTelemetry={setEditorTelemetry}
+        onEditorResourceBonus={handleEditorResourceBonus}
       />
 
       {gameState !== 'paused' && gameMode === 'MODE_RTS' && (
         <LoadingStatusOverlay
           items={assetItems}
           expanded={assetsDrawerOpen}
+          zenCollapsedSeq={zenCollapsedSeq}
           onToggleExpanded={() => setAssetsDrawerOpen((o) => !o)}
           onRetryAsset={handleRetryAsset}
           onRetryAllFailed={handleRetryAllFailed}
         />
       )}
 
-      {/* Compact Top-Center Survival-Horror Siren & Outpost Fortification Strip (RTS Only) */}
+      {/* Compact Top-Center Survival-Horror Siren & Outpost Fortification Strip (Dockable + <>) */}
       {gameState === 'playing' && gameMode === 'MODE_RTS' && (
         <div
           data-testid="siren-control-strip"
           className="fixed top-3 left-1/2 -translate-x-1/2 z-20 flex flex-col items-center gap-1.5 pointer-events-none"
         >
-          <div
-            className={`pointer-events-auto flex flex-wrap items-center gap-2 px-3 py-1.5 rounded-lg border text-xs shadow-lg ${
-              sirenSnapshot.active
-                ? 'bg-[rgba(42,10,18,0.92)] border-rose-500/65 text-rose-100'
-                : 'bg-[rgba(12,20,34,0.88)] border-slate-500/35 text-slate-100'
-            }`}
+          <DockablePanel
+            panelId="siren-bar"
+            title={sirenSnapshot.active ? 'SIREN ALERT' : 'Siren & Outpost Armory'}
+            accentClassName={sirenSnapshot.active ? 'text-rose-300' : 'text-amber-200'}
+            forceCollapsedSignal={zenCollapsedSeq}
+            className={sirenSnapshot.active ? 'border-rose-500/65 bg-[#2a0a12eb]' : 'border-slate-500/35'}
           >
+            <div
+              className={`flex flex-wrap items-center gap-2 px-3 py-1.5 text-xs ${
+                sirenSnapshot.active ? 'text-rose-100' : 'text-slate-100'
+              }`}
+            >
             {sirenSnapshot.active && sirenSnapshot.anomaly ? (
               <>
                 <AlertTriangle className="w-3.5 h-3.5 text-rose-400 shrink-0" />
                 <span className="font-semibold text-rose-200 whitespace-nowrap">
                   SIREN: {sirenSnapshot.anomaly.archetypeName}
+                </span>
+                <span className="px-1.5 py-0.5 rounded bg-orange-950/90 border border-orange-500/60 text-orange-200 font-mono-tabular text-[10px] inline-flex items-center gap-1 whitespace-nowrap">
+                  <Flame className="w-3 h-3 text-orange-400" />
+                  TORCH FIRE {sirenSnapshot.anomaly.fireRadius}m
                 </span>
                 <span className="text-slate-300 font-mono-tabular whitespace-nowrap">
                   Breach {Math.round(sirenSnapshot.anomaly.breachProgress * 100)}%
@@ -738,7 +1130,8 @@ export default function App() {
                 </ul>
               )}
             </div>
-          )}
+            )}
+          </DockablePanel>
         </div>
       )}
 
@@ -764,6 +1157,11 @@ export default function App() {
           discoveredPercent={discoveredPercent}
           muted={muted}
           dockOpen={dockOpen}
+          zenCollapsedSeq={zenCollapsedSeq}
+          zenActive={zenActive}
+          isPlayTestingLevel={isPlayTestingLevel}
+          campaignStatus={campaignStatus}
+          saveStatusText={saveStatusText}
           onStartWorld={handleStartWorld}
           onResume={() => setGameState('playing')}
           onPause={() => setGameState('paused')}
@@ -794,6 +1192,46 @@ export default function App() {
           onResetMist={handleResetMist}
           onToggleMute={handleToggleMute}
           onToggleDock={() => setDockOpen((o) => !o)}
+          onToggleZenView={handleToggleZenView}
+          onOpenLevelEditor={handleOpenLevelEditor}
+          onReturnToEditor={handleOpenLevelEditor}
+          onSaveCampaign={() => persistCampaignNow(true)}
+        />
+      )}
+
+      {gameMode === 'MODE_EDITOR' && (
+        <LevelEditorHUD
+          document={levelDoc}
+          savedSlots={savedSlots}
+          selectedEntityId={selectedEditorEntityId}
+          armedTemplateId={armedTemplateId}
+          gizmoMode={gizmoMode}
+          telemetry={editorTelemetry}
+          zenCollapsedSeq={zenCollapsedSeq}
+          onRenameDocument={(name) =>
+            setLevelDoc((prev) => ({ ...prev, name, updatedAt: new Date().toISOString() }))
+          }
+          onSaveSlot={handleEditorSaveSlot}
+          onLoadSlot={handleEditorLoadSlot}
+          onDeleteSlot={handleEditorDeleteSlot}
+          onExportJson={handleEditorExportJson}
+          onImportJson={handleEditorImportJson}
+          onResetDocument={handleEditorResetDocument}
+          onExitEditor={handleExitEditor}
+          onStartPlayTest={handleStartPlayTest}
+          onSelectCategoryTemplate={setArmedTemplateId}
+          onDropTemplateNow={handleEditorDropNow}
+          onSelectEntity={handleEditorSelectEntity}
+          onSetGizmoMode={handleEditorSetGizmoMode}
+          onUpdateEntity={handleEditorUpdateEntity}
+          onDuplicateEntity={handleEditorDuplicate}
+          onDeleteEntity={handleEditorDelete}
+          onLoadR2Mesh={handleEditorLoadR2}
+          onTestStrikeEntity={(id) => worldRef.current?.editorTestStrikeEntity(id)}
+          onTestBuildNow={(id) => {
+            worldRef.current?.editorTestBuildNow(id);
+          }}
+          onTestHumanInteract={(id) => worldRef.current?.editorTestHumanInteract(id)}
         />
       )}
 
@@ -807,6 +1245,74 @@ export default function App() {
           onSwapReserve={handleBattleSwapReserve}
           onFinishBattle={handleFinishBattle}
         />
+      )}
+
+      {gameMode === 'MODE_GAME_OVER' && (
+        <div
+          data-testid="game-over-overlay"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/82 p-4 pointer-events-auto"
+        >
+          <div className="w-full max-w-md rounded-xl border border-rose-500/50 bg-[#140a0e] p-6 sm:p-7 shadow-2xl text-slate-100">
+            <div className="flex items-center gap-3 mb-3">
+              <div className="w-11 h-11 rounded-lg bg-rose-900/60 border border-rose-500/50 flex items-center justify-center shrink-0">
+                <Skull className="w-6 h-6 text-rose-300" />
+              </div>
+              <div>
+                <h2 className="font-display text-2xl sm:text-3xl font-bold tracking-wide text-rose-200">
+                  GAME OVER
+                </h2>
+                <p className="text-xs sm:text-sm text-rose-300/90 font-medium">
+                  {gameOverReason === 'main-base-destroyed'
+                    ? 'Main Base Citadel Consumed by Red-Darkness Torch Fire'
+                    : 'All Six Squad Operatives Fallen in the Frosthold'}
+                </p>
+              </div>
+            </div>
+
+            {campaignStatus && (
+              <div className="grid grid-cols-2 gap-2 my-4 text-xs font-mono-tabular">
+                <div className="rounded-lg bg-black/45 border border-white/10 p-2.5">
+                  <div className="text-slate-400">Trees Burned</div>
+                  <div className="text-amber-300 font-semibold mt-0.5">
+                    {campaignStatus.destroyedCounts.trees}
+                  </div>
+                </div>
+                <div className="rounded-lg bg-black/45 border border-white/10 p-2.5">
+                  <div className="text-slate-400">Rocks Shattered</div>
+                  <div className="text-amber-300 font-semibold mt-0.5">
+                    {campaignStatus.destroyedCounts.rocks}
+                  </div>
+                </div>
+                <div className="rounded-lg bg-black/45 border border-white/10 p-2.5">
+                  <div className="text-slate-400">Buildings Lost</div>
+                  <div className="text-rose-300 font-semibold mt-0.5">
+                    {campaignStatus.destroyedCounts.buildings}
+                  </div>
+                </div>
+                <div className="rounded-lg bg-black/45 border border-white/10 p-2.5">
+                  <div className="text-slate-400">Vehicles Wrecked</div>
+                  <div className="text-rose-300 font-semibold mt-0.5">
+                    {campaignStatus.destroyedCounts.vehicles}
+                  </div>
+                </div>
+              </div>
+            )}
+
+            <p className="text-xs text-slate-300 mb-5 leading-relaxed">
+              Environmental destruction remains permanent across saves until you restart the frontier campaign.
+            </p>
+
+            <button
+              type="button"
+              data-testid="restart-campaign-btn"
+              onClick={handleRestartCampaign}
+              className="w-full py-3 rounded-lg bg-[#c42838] hover:bg-[#d63445] text-white font-semibold text-sm flex items-center justify-center gap-2 shadow-lg transition-colors cursor-pointer"
+            >
+              <RotateCcw className="w-4 h-4" />
+              <span>Restart Campaign</span>
+            </button>
+          </div>
+        </div>
       )}
 
       <StormTransitionOverlay

@@ -1,8 +1,10 @@
 import * as THREE from 'three';
 import {
   computeVehicleTerrainPose,
+  getBridgeAt,
   getVehicleLedIntensities,
   isInWater,
+  WORLD_PLAY_HALF_EXTENT,
   type TimeOfDayKind,
 } from './simulation';
 import {
@@ -10,9 +12,25 @@ import {
   type MistUniforms,
 } from './toonMaterials';
 import type { ProceduralTexturePack } from './textures';
-import type { UnitCommandMode } from './rtsSelection';
+import {
+  MAX_BIG_VEHICLE_SEATS,
+  MAX_SMALL_VEHICLE_SEATS,
+  type TransportSeatAnchor,
+  type UnitCommandMode,
+} from './rtsSelection';
 import { attachTransportSeats, type TransportSeatController } from './vehicleSeats';
-import type { TransportSeatAnchor } from './rtsSelection';
+import { createClothFlagMesh, updateClothFlagNodes, type ClothFlagNode } from './shipBuilder';
+import {
+  buildAegis6x6TankModel,
+  buildExpedition4x4Model,
+  buildFrogBuggyModel,
+  buildSolarisInterceptorModel,
+  buildValkyrieSuperbikeModel,
+  createDoorHatchController,
+  createVehicleGlassMaterial,
+  type DoorHatchController,
+  type DoorHingeSpec,
+} from './referenceVehicles';
 
 export interface VehicleLedRig {
   frontMat: THREE.MeshStandardMaterial;
@@ -29,8 +47,15 @@ export interface AnimatedVehicle {
   label: string;
   subType: string;
   category: 'construction' | 'combat';
+  seatCapacity: 2 | 5;
+  hp: number;
+  maxHp: number;
+  destroyed: boolean;
+  burning: boolean;
+  burnFlashTimer: number;
   root: THREE.Group;
   bodyTilt: THREE.Group;
+  burnFlameGroup: THREE.Group;
   selectionRing: THREE.Mesh;
   selectionRadius: number;
   selected: boolean;
@@ -39,6 +64,9 @@ export interface AnimatedVehicle {
   x: number;
   z: number;
   facing: number;
+  spawnX: number;
+  spawnZ: number;
+  spawnFacing: number;
   halfWheelBase: number;
   halfTrack: number;
   waypoints?: Array<[number, number]>;
@@ -48,6 +76,17 @@ export interface AnimatedVehicle {
   wheelRadius: number;
   leds: VehicleLedRig;
   seatController: TransportSeatController;
+  doorController: DoorHatchController;
+  flagNodes: ClothFlagNode[];
+  triggerDoorsOpen: () => void;
+  applyDamage: (amount: number) => { destroyedNow: boolean; ejectedIds: string[] };
+  restoreState: (state: {
+    x: number;
+    z: number;
+    facing: number;
+    hp: number;
+    destroyed: boolean;
+  }) => void;
   customAnimate: (elapsed: number, dt: number, movingSpeed: number) => void;
 }
 
@@ -58,22 +97,34 @@ export interface VehicleFleetHandle {
   issueVehicleMoveOrder: (id: string, targetX: number, targetZ: number) => void;
   setVehicleHold: (id: string) => void;
   resumeVehiclePatrol: (id: string) => void;
-  update: (dt: number, elapsed: number, timeOfDay: TimeOfDayKind) => void;
+  resetAllVehicles: () => void;
+  update: (
+    dt: number,
+    elapsed: number,
+    timeOfDay: TimeOfDayKind,
+    windSpeedMps?: number,
+    gustPulse?: number,
+  ) => void;
   dispose: () => void;
 }
 
-const VEHICLE_METADATA: Record<string, { label: string; subType: string }> = {
-  'excavator-pc602': { label: 'Excavator PC-602', subType: 'Tracked Excavator' },
-  'autocrane-1702': { label: 'Autocrane 1702', subType: 'Mobile Crane' },
-  'backhoe-hulna': { label: 'Backhoe Hulna', subType: 'Loader Backhoe' },
-  'dump-truck-606': { label: 'Dump Truck 606', subType: 'Hauler Truck' },
-  'wheel-loader-505': { label: 'Wheel Loader 505', subType: 'Front Loader' },
-  'road-roller-rr604': { label: 'Road Roller RR604', subType: 'Compactor Roller' },
-  'forklift-53': { label: 'Forklift #53', subType: 'Supply Forklift' },
-  'ravager-8x8': { label: 'Ravager 8x8', subType: 'Armored Recon' },
-  'nomad-418-buggy': { label: 'Nomad #418', subType: 'Assault Buggy' },
-  'ironclad-behemoth': { label: 'Ironclad Behemoth', subType: 'Heavy War Rig' },
-  'sentinel-guntank-apc': { label: 'Sentinel Guntank', subType: 'Combat APC' },
+const VEHICLE_METADATA: Record<string, { label: string; subType: string; maxHp: number; seats: 2 | 5 }> = {
+  'excavator-pc602': { label: 'Excavator PC-602', subType: 'Tracked Excavator', maxHp: 420, seats: 5 },
+  'autocrane-1702': { label: 'Autocrane 1702', subType: 'Mobile Crane (Flagged)', maxHp: 520, seats: 5 },
+  'backhoe-hulna': { label: 'Backhoe Hulna', subType: 'Loader Backhoe', maxHp: 380, seats: 5 },
+  'dump-truck-606': { label: 'Dump Truck 606', subType: 'Hauler Truck (Flagged)', maxHp: 460, seats: 5 },
+  'wheel-loader-505': { label: 'Wheel Loader 505', subType: 'Front Loader', maxHp: 410, seats: 5 },
+  'road-roller-rr604': { label: 'Road Roller RR604', subType: 'Compactor Roller', maxHp: 400, seats: 5 },
+  'forklift-53': { label: 'Forklift #53', subType: 'Supply Forklift (2-Seat)', maxHp: 220, seats: 2 },
+  'ravager-8x8': { label: 'Ravager 8x8', subType: 'Armored Siege Rig (Flagged)', maxHp: 640, seats: 5 },
+  'nomad-418-buggy': { label: 'Nomad #418', subType: 'Assault Buggy (2-Seat)', maxHp: 280, seats: 2 },
+  'ironclad-behemoth': { label: 'Ironclad Behemoth', subType: 'Heavy War Rig (Flagged)', maxHp: 720, seats: 5 },
+  'sentinel-guntank-apc': { label: 'Sentinel Guntank', subType: 'Combat APC (Flagged)', maxHp: 580, seats: 5 },
+  'frog-buggy': { label: 'The FROG #1', subType: 'Dune Interceptor (2-Seat)', maxHp: 260, seats: 2 },
+  'solaris-interceptor': { label: 'Solaris Interceptor', subType: 'Cyber Coupe (2-Seat)', maxHp: 290, seats: 2 },
+  'expedition-4x4-rig': { label: 'Expedition 4x4 Rig', subType: 'Heavy Tactical Van (Flagged)', maxHp: 560, seats: 5 },
+  'valkyrie-superbike': { label: 'Valkyrie Superbike', subType: 'Cyber Moto (2-Seat)', maxHp: 210, seats: 2 },
+  'aegis-6x6-tank': { label: 'Aegis 6x6 Heavy Tank', subType: 'Articulated MBT (Flagged)', maxHp: 780, seats: 5 },
 };
 
 function makeCanvas(w: number, h: number): [HTMLCanvasElement, CanvasRenderingContext2D] {
@@ -547,11 +598,7 @@ export function buildVehicleFleet(
     mistUniforms,
     { rimColor: 0xd9ebff, rimStrength: 0.48, inkStrength: 0.46 },
   );
-  const matGlass = createAnimeToonMaterial(
-    { color: 0x3b6584, gradientMap, transparent: true, opacity: 0.36, depthWrite: false },
-    mistUniforms,
-    { rimColor: 0xc8e8ff, rimStrength: 0.72, inkStrength: 0.25 },
-  );
+  const matGlass = createVehicleGlassMaterial(isSoftwareGl, 0xc9eeff);
   const matHazard = createAnimeToonMaterial(
     { map: hazardTex, gradientMap },
     mistUniforms,
@@ -592,6 +639,93 @@ export function buildVehicleFleet(
     mistUniforms,
     { rimColor: 0xffe4bd, rimStrength: 0.25, inkStrength: 0.42 },
   );
+  const matBurnFlame = new THREE.MeshBasicMaterial({
+    color: 0xff5a1f,
+    transparent: true,
+    opacity: 0.86,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+  });
+
+  /** Helper to add transparent glass cab shell so interior Pilot/Copilot/Watchers remain crisp */
+  const addOpticalCabGlass = (
+    parent: THREE.Object3D,
+    w: number,
+    h: number,
+    d: number,
+    px: number,
+    py: number,
+    pz: number,
+  ): THREE.Mesh => {
+    const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), matGlass);
+    m.position.set(px, py, pz);
+    m.renderOrder = 5;
+    parent.add(m);
+    return m;
+  };
+
+  /** Helper to attach animated gullwing/side door hatch panels onto existing vehicles */
+  const addAnimatedCabDoor = (
+    parent: THREE.Object3D,
+    hingeX: number,
+    hingeY: number,
+    hingeZ: number,
+    panelW: number,
+    panelH: number,
+    panelD: number,
+    doorMat: THREE.Material,
+    openDirSign: 1 | -1,
+    hinges: DoorHingeSpec[],
+  ): void => {
+    const pivot = new THREE.Group();
+    pivot.position.set(hingeX, hingeY, hingeZ);
+    const frame = new THREE.Mesh(new THREE.BoxGeometry(panelW, panelH, panelD), doorMat);
+    frame.position.set(openDirSign * panelW * 0.4, panelH * 0.5, 0);
+    pivot.add(frame);
+    const win = new THREE.Mesh(
+      new THREE.BoxGeometry(panelW * 0.72, panelH * 0.44, panelD * 1.1),
+      matGlass,
+    );
+    win.position.set(openDirSign * panelW * 0.4, panelH * 0.68, 0);
+    win.renderOrder = 5;
+    pivot.add(win);
+    parent.add(pivot);
+    hinges.push({
+      pivot,
+      axis: 'z',
+      closedAngle: 0,
+      openAngle: -openDirSign * 1.12,
+    });
+  };
+
+  /** Helper to attach dynamic wind-rippling banner flag to large rigs */
+  const attachBigVehicleFlag = (
+    parent: THREE.Object3D,
+    px: number,
+    py: number,
+    pz: number,
+    flagNodes: ClothFlagNode[],
+    pennant = false,
+  ): void => {
+    const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.025, 0.032, 1.55, 6), matGunmetal);
+    pole.position.set(px, py + 0.78, pz);
+    parent.add(pole);
+    const fn = createClothFlagMesh(
+      pennant ? 1.35 : 1.15,
+      pennant ? 0.36 : 0.68,
+      10,
+      4,
+      pennant ? textures.flagPennantMap : textures.flagEnsignMap,
+      gradientMap,
+      mistUniforms,
+      1.8,
+      1.1,
+      pennant,
+    );
+    fn.mesh.position.set(px, py + 1.48, pz);
+    parent.add(fn.mesh);
+    flagNodes.push(fn);
+  };
 
   const vehicles: AnimatedVehicle[] = [];
 
@@ -609,6 +743,8 @@ export function buildVehicleFleet(
       leds: VehicleLedRig;
       seatAnchors: ReadonlyArray<TransportSeatAnchor>;
       seatHost?: THREE.Group;
+      doorController?: DoorHatchController;
+      flagNodes?: ClothFlagNode[];
       customAnimate: (elapsed: number, dt: number, movingSpeed: number) => void;
     },
     waypoints?: Array<[number, number]>,
@@ -639,14 +775,38 @@ export function buildVehicleFleet(
     root.add(selectionRing);
 
     const wheels: THREE.Object3D[] = [];
-    const { leds, seatAnchors, seatHost, customAnimate } = buildBody(bodyTilt, wheels);
+    const built = buildBody(bodyTilt, wheels);
+    const meta = VEHICLE_METADATA[id] ?? {
+      label: id,
+      subType: category === 'combat' ? 'Combat Vehicle' : 'Construction Rig',
+      maxHp: 400,
+      seats: built.seatAnchors.length <= 2 ? (2 as const) : (5 as const),
+    };
+    const seatCapacity: 2 | 5 = meta.seats;
+    const enforcedAnchors = built.seatAnchors.slice(
+      0,
+      seatCapacity === 2 ? MAX_SMALL_VEHICLE_SEATS : MAX_BIG_VEHICLE_SEATS,
+    );
+
     const seatController = attachTransportSeats(
       id,
-      seatHost ?? bodyTilt,
-      seatAnchors,
+      built.seatHost ?? bodyTilt,
+      enforcedAnchors,
       gradientMap,
       mistUniforms,
     );
+    const doorController = built.doorController ?? createDoorHatchController();
+    seatController.setOnDoorPulse?.(() => doorController.triggerOpen(2.6));
+
+    // Burn flame cluster (visible when taking radial anomaly fire or wrecked)
+    const burnFlameGroup = new THREE.Group();
+    burnFlameGroup.visible = false;
+    for (let f = 0; f < 3; f++) {
+      const cone = new THREE.Mesh(new THREE.ConeGeometry(0.42 + f * 0.08, 1.35 + f * 0.25, 7), matBurnFlame);
+      cone.position.set((f - 1) * 0.45, 1.45, (f % 2 === 0 ? 0.3 : -0.3));
+      burnFlameGroup.add(cone);
+    }
+    bodyTilt.add(burnFlameGroup);
 
     const pose = computeVehicleTerrainPose(startX, startZ, startFacing, halfWheelBase, halfTrack);
     root.position.set(startX, pose.y, startZ);
@@ -654,19 +814,22 @@ export function buildVehicleFleet(
     bodyTilt.rotation.x = pose.pitch;
     bodyTilt.rotation.z = pose.roll;
 
-    const meta = VEHICLE_METADATA[id] ?? {
-      label: id,
-      subType: category === 'combat' ? 'Combat Vehicle' : 'Construction Rig',
-    };
-
     group.add(root);
-    vehicles.push({
+
+    const veh: AnimatedVehicle = {
       id,
       label: meta.label,
       subType: meta.subType,
       category,
+      seatCapacity,
+      hp: meta.maxHp,
+      maxHp: meta.maxHp,
+      destroyed: false,
+      burning: false,
+      burnFlashTimer: 0,
       root,
       bodyTilt,
+      burnFlameGroup,
       selectionRing,
       selectionRadius,
       selected: false,
@@ -675,6 +838,9 @@ export function buildVehicleFleet(
       x: startX,
       z: startZ,
       facing: startFacing,
+      spawnX: startX,
+      spawnZ: startZ,
+      spawnFacing: startFacing,
       halfWheelBase,
       halfTrack,
       waypoints,
@@ -682,10 +848,54 @@ export function buildVehicleFleet(
       speed,
       wheels,
       wheelRadius,
-      leds,
+      leds: built.leds,
       seatController,
-      customAnimate,
-    });
+      doorController,
+      flagNodes: built.flagNodes ?? [],
+      triggerDoorsOpen: () => doorController.triggerOpen(2.8),
+      applyDamage: (amount: number) => {
+        if (veh.destroyed || amount <= 0) {
+          return { destroyedNow: false, ejectedIds: [] };
+        }
+        veh.hp = Math.max(0, veh.hp - amount);
+        veh.burning = true;
+        veh.burnFlashTimer = 1.6;
+        if (veh.hp <= 0) {
+          veh.destroyed = true;
+          veh.commandMode = 'hold';
+          veh.manualOrder = null;
+          veh.bodyTilt.rotation.z += 0.14;
+          veh.burnFlameGroup.visible = true;
+          const ejectedIds = veh.seatController.clearPassengers();
+          doorController.triggerOpen(4.0);
+          return { destroyedNow: true, ejectedIds };
+        }
+        return { destroyedNow: false, ejectedIds: [] };
+      },
+      restoreState: (state) => {
+        veh.x = state.x;
+        veh.z = state.z;
+        veh.facing = state.facing;
+        veh.hp = Math.max(0, Math.min(veh.maxHp, state.hp));
+        veh.destroyed = state.destroyed || veh.hp <= 0;
+        veh.burning = veh.destroyed;
+        veh.burnFlameGroup.visible = veh.destroyed;
+        veh.commandMode = veh.destroyed
+          ? 'hold'
+          : veh.waypoints && veh.waypoints.length > 1 && veh.speed > 0
+            ? 'patrol'
+            : 'hold';
+        veh.manualOrder = null;
+        const p = computeVehicleTerrainPose(veh.x, veh.z, veh.facing, veh.halfWheelBase, veh.halfTrack);
+        veh.root.position.set(veh.x, p.y, veh.z);
+        veh.root.rotation.y = veh.facing;
+        veh.bodyTilt.rotation.x = p.pitch;
+        veh.bodyTilt.rotation.z = p.roll + (veh.destroyed ? 0.14 : 0);
+      },
+      customAnimate: built.customAnimate,
+    };
+
+    vehicles.push(veh);
   };
 
   // =========================================================================
@@ -729,12 +939,14 @@ export function buildVehicleFleet(
       decalPlate.rotation.y = Math.PI / 2;
       upperTurret.add(decalPlate);
 
-      const cab = new THREE.Mesh(new THREE.BoxGeometry(0.72, 1.05, 1.05), matGlass);
-      cab.position.set(-0.34, 0.98, 0.22);
-      upperTurret.add(cab);
+      const cab = addOpticalCabGlass(upperTurret, 0.72, 1.05, 1.05, -0.34, 0.98, 0.22);
+      void cab;
       const cabRoof = new THREE.Mesh(new THREE.BoxGeometry(0.78, 0.1, 1.12), matIndustrialAmber);
       cabRoof.position.set(-0.34, 1.54, 0.22);
       upperTurret.add(cabRoof);
+
+      const hinges: DoorHingeSpec[] = [];
+      addAnimatedCabDoor(upperTurret, -0.71, 0.45, 0.22, 0.08, 0.88, 0.72, matIndustrialAmber, -1, hinges);
 
       const boomPivot = new THREE.Group();
       boomPivot.position.set(0.28, 0.65, 0.65);
@@ -773,10 +985,13 @@ export function buildVehicleFleet(
       return {
         leds,
         seatHost: upperTurret,
+        doorController: createDoorHatchController(hinges),
         seatAnchors: [
           { role: 'driver', localPos: [-0.34, 0.72, 0.16], localYaw: 0, pose: 'driver' },
-          { role: 'copilot', localPos: [0.34, 0.86, -0.45], localYaw: 0.25, pose: 'copilot' },
-          { role: 'passenger', localPos: [-0.28, 0.86, -0.68], localYaw: -0.35, pose: 'copilot' },
+          { role: 'copilot', localPos: [0.34, 0.86, -0.32], localYaw: 0.25, pose: 'copilot' },
+          { role: 'watcher', localPos: [-0.42, 0.88, -0.78], localYaw: -0.65, pose: 'watcher' },
+          { role: 'watcher', localPos: [0.42, 0.88, -0.78], localYaw: 0.65, pose: 'watcher' },
+          { role: 'watcher', localPos: [0.0, 0.88, -0.96], localYaw: Math.PI, pose: 'watcher' },
         ],
         customAnimate: (elapsed) => {
           upperTurret.rotation.y = Math.sin(elapsed * 0.48) * 0.55;
@@ -834,12 +1049,17 @@ export function buildVehicleFleet(
       frontCab.position.set(0, 1.12, 1.75);
       frontCab.castShadow = true;
       body.add(frontCab);
-      const frontGlass = new THREE.Mesh(new THREE.BoxGeometry(1.42, 0.58, 1.18), matGlass);
-      frontGlass.position.set(0, 1.64, 1.75);
-      body.add(frontGlass);
+      addOpticalCabGlass(body, 1.42, 0.58, 1.18, 0, 1.64, 1.75);
       const frontCabRoof = new THREE.Mesh(new THREE.BoxGeometry(1.5, 0.1, 1.28), matHulnaTan);
       frontCabRoof.position.set(0, 1.96, 1.75);
       body.add(frontCabRoof);
+
+      const hinges: DoorHingeSpec[] = [];
+      addAnimatedCabDoor(body, -0.76, 1.0, 1.75, 0.08, 0.86, 0.75, matHulnaTan, -1, hinges);
+      addAnimatedCabDoor(body, 0.76, 1.0, 1.75, 0.08, 0.86, 0.75, matHulnaTan, 1, hinges);
+
+      const flagNodes: ClothFlagNode[] = [];
+      attachBigVehicleFlag(body, -0.62, 1.96, 1.25, flagNodes, false);
 
       // Upper slewing crane turret + raised telescoping boom + hanging red crane hook
       const craneTurret = new THREE.Group();
@@ -850,9 +1070,7 @@ export function buildVehicleFleet(
       turretBase.position.set(0, 0.35, -0.2);
       craneTurret.add(turretBase);
 
-      const opCab = new THREE.Mesh(new THREE.BoxGeometry(0.62, 0.92, 0.95), matGlass);
-      opCab.position.set(-0.55, 0.65, 0.25);
-      craneTurret.add(opCab);
+      addOpticalCabGlass(craneTurret, 0.62, 0.92, 0.95, -0.55, 0.65, 0.25);
 
       const boomGroup = new THREE.Group();
       boomGroup.position.set(0.1, 0.65, -0.65);
@@ -894,10 +1112,14 @@ export function buildVehicleFleet(
 
       return {
         leds,
+        doorController: createDoorHatchController(hinges),
+        flagNodes,
         seatAnchors: [
           { role: 'driver', localPos: [-0.36, 1.32, 1.65], localYaw: 0, pose: 'driver' },
           { role: 'copilot', localPos: [0.36, 1.32, 1.65], localYaw: -0.1, pose: 'copilot' },
-          { role: 'passenger', localPos: [0.0, 1.02, 0.55], localYaw: 0.2, pose: 'copilot' },
+          { role: 'watcher', localPos: [-0.55, 1.02, 0.35], localYaw: -0.5, pose: 'watcher' },
+          { role: 'watcher', localPos: [0.58, 1.02, 0.35], localYaw: 0.5, pose: 'watcher' },
+          { role: 'watcher', localPos: [0.0, 1.02, -1.85], localYaw: Math.PI, pose: 'watcher' },
         ],
         customAnimate: (elapsed) => {
           craneTurret.rotation.y = Math.sin(elapsed * 0.35) * 0.42;
@@ -924,12 +1146,14 @@ export function buildVehicleFleet(
       hull.castShadow = true;
       body.add(hull);
 
-      const cab = new THREE.Mesh(new THREE.BoxGeometry(1.06, 1.05, 1.22), matGlass);
-      cab.position.set(0, 1.52, -0.2);
-      body.add(cab);
+      addOpticalCabGlass(body, 1.06, 1.05, 1.22, 0, 1.52, -0.2);
       const cabRoof = new THREE.Mesh(new THREE.BoxGeometry(1.16, 0.12, 1.32), matHulnaTan);
       cabRoof.position.set(0, 2.08, -0.2);
       body.add(cabRoof);
+
+      const hinges: DoorHingeSpec[] = [];
+      addAnimatedCabDoor(body, -0.56, 0.98, -0.2, 0.08, 0.92, 0.72, matHulnaTan, -1, hinges);
+      addAnimatedCabDoor(body, 0.56, 0.98, -0.2, 0.08, 0.92, 0.72, matHulnaTan, 1, hinges);
 
       // Rear larger tires + front tires
       for (const side of [-0.75, 0.75]) {
@@ -989,10 +1213,13 @@ export function buildVehicleFleet(
 
       return {
         leds,
+        doorController: createDoorHatchController(hinges),
         seatAnchors: [
           { role: 'driver', localPos: [-0.22, 1.15, -0.18], localYaw: 0, pose: 'driver' },
           { role: 'copilot', localPos: [0.24, 1.15, -0.25], localYaw: -0.15, pose: 'copilot' },
-          { role: 'passenger', localPos: [0.0, 1.08, -0.92], localYaw: Math.PI * 0.85, pose: 'copilot' },
+          { role: 'watcher', localPos: [0.0, 1.08, -0.92], localYaw: Math.PI * 0.85, pose: 'watcher' },
+          { role: 'watcher', localPos: [-0.54, 1.02, 0.55], localYaw: -0.45, pose: 'watcher' },
+          { role: 'watcher', localPos: [0.54, 1.02, 0.55], localYaw: 0.45, pose: 'watcher' },
         ],
         customAnimate: (elapsed) => {
           loaderArm.rotation.x = -0.12 + Math.sin(elapsed * 0.9) * 0.14;
@@ -1042,12 +1269,17 @@ export function buildVehicleFleet(
       cab.position.set(0, 1.24, 0.55);
       cab.castShadow = true;
       body.add(cab);
-      const ws = new THREE.Mesh(new THREE.BoxGeometry(1.22, 0.52, 0.88), matGlass);
-      ws.position.set(0, 1.7, 0.55);
-      body.add(ws);
+      addOpticalCabGlass(body, 1.22, 0.52, 0.88, 0, 1.7, 0.55);
       const cabRoof = new THREE.Mesh(new THREE.BoxGeometry(1.28, 0.09, 0.96), matIndustrialAmber);
       cabRoof.position.set(0, 1.98, 0.55);
       body.add(cabRoof);
+
+      const hinges: DoorHingeSpec[] = [];
+      addAnimatedCabDoor(body, -0.64, 1.08, 0.55, 0.08, 0.78, 0.66, matIndustrialAmber, -1, hinges);
+      addAnimatedCabDoor(body, 0.64, 1.08, 0.55, 0.08, 0.78, 0.66, matIndustrialAmber, 1, hinges);
+
+      const flagNodes: ClothFlagNode[] = [];
+      attachBigVehicleFlag(body, 0.58, 1.98, 0.25, flagNodes, true);
 
       const decalMat = createAnimeToonMaterial({ map: tex606, gradientMap }, mistUniforms);
       const sideBadge = new THREE.Mesh(new THREE.PlaneGeometry(0.6, 0.32), decalMat);
@@ -1076,10 +1308,14 @@ export function buildVehicleFleet(
 
       return {
         leds,
+        doorController: createDoorHatchController(hinges),
+        flagNodes,
         seatAnchors: [
           { role: 'driver', localPos: [-0.3, 1.42, 0.52], localYaw: 0, pose: 'driver' },
           { role: 'copilot', localPos: [0.3, 1.42, 0.52], localYaw: -0.1, pose: 'copilot' },
-          { role: 'passenger', localPos: [0.0, 1.32, -0.75], localYaw: 0.3, pose: 'copilot' },
+          { role: 'watcher', localPos: [-0.52, 1.32, -0.75], localYaw: -0.45, pose: 'watcher' },
+          { role: 'watcher', localPos: [0.52, 1.32, -0.75], localYaw: 0.45, pose: 'watcher' },
+          { role: 'watcher', localPos: [0.0, 1.34, -1.55], localYaw: Math.PI, pose: 'watcher' },
         ],
         customAnimate: (elapsed) => {
           const lift = Math.max(0, Math.sin(elapsed * 0.55) - 0.35) * 0.42;
@@ -1113,12 +1349,14 @@ export function buildVehicleFleet(
       rearBody.castShadow = true;
       body.add(rearBody);
 
-      const cab = new THREE.Mesh(new THREE.BoxGeometry(1.12, 0.95, 1.05), matGlass);
-      cab.position.set(0, 1.72, -0.25);
-      body.add(cab);
+      addOpticalCabGlass(body, 1.12, 0.95, 1.05, 0, 1.72, -0.25);
       const roof = new THREE.Mesh(new THREE.BoxGeometry(1.2, 0.12, 1.15), matIndustrialAmber);
       roof.position.set(0, 2.22, -0.25);
       body.add(roof);
+
+      const hinges: DoorHingeSpec[] = [];
+      addAnimatedCabDoor(body, -0.58, 1.18, -0.25, 0.08, 0.86, 0.68, matIndustrialAmber, -1, hinges);
+      addAnimatedCabDoor(body, 0.58, 1.18, -0.25, 0.08, 0.86, 0.68, matIndustrialAmber, 1, hinges);
 
       const decalMat = createAnimeToonMaterial({ map: tex505, gradientMap }, mistUniforms);
       const badge = new THREE.Mesh(new THREE.PlaneGeometry(0.65, 0.35), decalMat);
@@ -1161,10 +1399,13 @@ export function buildVehicleFleet(
 
       return {
         leds,
+        doorController: createDoorHatchController(hinges),
         seatAnchors: [
           { role: 'driver', localPos: [-0.22, 1.36, -0.22], localYaw: 0, pose: 'driver' },
           { role: 'copilot', localPos: [0.24, 1.36, -0.28], localYaw: -0.18, pose: 'copilot' },
-          { role: 'passenger', localPos: [0.0, 1.35, -1.08], localYaw: 0.25, pose: 'copilot' },
+          { role: 'watcher', localPos: [-0.46, 1.36, -1.08], localYaw: -0.4, pose: 'watcher' },
+          { role: 'watcher', localPos: [0.46, 1.36, -1.08], localYaw: 0.4, pose: 'watcher' },
+          { role: 'watcher', localPos: [0.0, 1.36, -1.32], localYaw: Math.PI, pose: 'watcher' },
         ],
         customAnimate: (elapsed) => {
           boomGroup.rotation.x = -0.1 + Math.sin(elapsed * 1.1) * 0.16;
@@ -1197,12 +1438,14 @@ export function buildVehicleFleet(
       rearHull.castShadow = true;
       body.add(rearHull);
 
-      const cab = new THREE.Mesh(new THREE.BoxGeometry(0.96, 0.85, 0.82), matGlass);
-      cab.position.set(0, 1.56, -0.4);
-      body.add(cab);
+      addOpticalCabGlass(body, 0.96, 0.85, 0.82, 0, 1.56, -0.4);
       const canopy = new THREE.Mesh(new THREE.BoxGeometry(1.06, 0.1, 0.95), matIndustrialAmber);
       canopy.position.set(0, 2.02, -0.4);
       body.add(canopy);
+
+      const hinges: DoorHingeSpec[] = [];
+      addAnimatedCabDoor(body, -0.5, 1.08, -0.4, 0.07, 0.78, 0.56, matIndustrialAmber, -1, hinges);
+      addAnimatedCabDoor(body, 0.5, 1.08, -0.4, 0.07, 0.78, 0.56, matIndustrialAmber, 1, hinges);
 
       // Rear big tires
       for (const side of [-0.72, 0.72]) {
@@ -1243,10 +1486,13 @@ export function buildVehicleFleet(
 
       return {
         leds,
+        doorController: createDoorHatchController(hinges),
         seatAnchors: [
           { role: 'driver', localPos: [-0.2, 1.24, -0.38], localYaw: 0, pose: 'driver' },
           { role: 'copilot', localPos: [0.22, 1.24, -0.44], localYaw: -0.12, pose: 'copilot' },
-          { role: 'passenger', localPos: [0.0, 1.22, -1.12], localYaw: 0.25, pose: 'copilot' },
+          { role: 'watcher', localPos: [-0.42, 1.22, -1.12], localYaw: -0.45, pose: 'watcher' },
+          { role: 'watcher', localPos: [0.42, 1.22, -1.12], localYaw: 0.45, pose: 'watcher' },
+          { role: 'watcher', localPos: [0.0, 1.22, -1.32], localYaw: Math.PI, pose: 'watcher' },
         ],
         customAnimate: () => {},
       };
@@ -1294,6 +1540,10 @@ export function buildVehicleFleet(
       cageRoof.position.set(0, 1.7, -0.09);
       body.add(cageRoof);
 
+      addOpticalCabGlass(body, 0.78, 0.72, 0.06, 0, 1.28, 0.34);
+      const hinges: DoorHingeSpec[] = [];
+      addAnimatedCabDoor(body, -0.48, 0.84, -0.1, 0.06, 0.65, 0.52, matIndustrialAmber, -1, hinges);
+
       for (const wz of [-0.62, 0.35]) {
         for (const side of [-0.58, 0.58]) {
           const w = buildWheelMesh(0.32, 0.22, matRubber, matGunmetal);
@@ -1337,10 +1587,10 @@ export function buildVehicleFleet(
 
       return {
         leds,
+        doorController: createDoorHatchController(hinges),
         seatAnchors: [
-          { role: 'driver', localPos: [0.0, 0.85, -0.1], localYaw: 0, pose: 'driver' },
-          { role: 'copilot', localPos: [-0.34, 0.84, -0.58], localYaw: -0.35, pose: 'copilot' },
-          { role: 'passenger', localPos: [0.34, 0.84, -0.58], localYaw: 0.35, pose: 'copilot' },
+          { role: 'driver', localPos: [-0.18, 0.85, -0.1], localYaw: 0, pose: 'driver' },
+          { role: 'copilot', localPos: [0.22, 0.85, -0.24], localYaw: 0.18, pose: 'copilot' },
         ],
         customAnimate: (elapsed) => {
           forkCarriage.position.y = 0.25 + (Math.sin(elapsed * 1.15) * 0.5 + 0.5) * 0.72;
@@ -1383,13 +1633,19 @@ export function buildVehicleFleet(
       crimsonCabLower.castShadow = true;
       body.add(crimsonCabLower);
 
-      const crimsonCabGlass = new THREE.Mesh(new THREE.BoxGeometry(1.88, 0.66, 1.54), matGlass);
-      crimsonCabGlass.position.set(0, 1.62, 1.55);
-      body.add(crimsonCabGlass);
+      addOpticalCabGlass(body, 1.88, 0.66, 1.54, 0, 1.62, 1.55);
 
       const crimsonCabRoof = new THREE.Mesh(new THREE.BoxGeometry(1.98, 0.1, 1.66), matCrimsonArmor);
       crimsonCabRoof.position.set(0, 2.0, 1.55);
       body.add(crimsonCabRoof);
+
+      const hinges: DoorHingeSpec[] = [];
+      addAnimatedCabDoor(body, -1.0, 1.24, 1.55, 0.1, 0.76, 1.05, matCrimsonArmor, -1, hinges);
+      addAnimatedCabDoor(body, 1.0, 1.24, 1.55, 0.1, 0.76, 1.05, matCrimsonArmor, 1, hinges);
+
+      const flagNodes: ClothFlagNode[] = [];
+      attachBigVehicleFlag(body, -0.85, 1.72, -2.2, flagNodes, false);
+      attachBigVehicleFlag(body, 0.85, 1.72, -2.2, flagNodes, true);
 
       const visorBars = new THREE.Mesh(new THREE.BoxGeometry(1.72, 0.07, 0.14), matRubber);
       visorBars.position.set(0, 1.88, 2.38);
@@ -1482,10 +1738,14 @@ export function buildVehicleFleet(
 
       return {
         leds,
+        doorController: createDoorHatchController(hinges),
+        flagNodes,
         seatAnchors: [
           { role: 'driver', localPos: [-0.42, 1.18, 1.56], localYaw: 0, pose: 'driver' },
           { role: 'copilot', localPos: [0.42, 1.18, 1.56], localYaw: -0.08, pose: 'copilot' },
-          { role: 'passenger', localPos: [0.0, 1.72, -1.25], localYaw: 0.25, pose: 'copilot' },
+          { role: 'watcher', localPos: [-0.72, 1.72, -1.25], localYaw: -0.6, pose: 'watcher' },
+          { role: 'watcher', localPos: [0.72, 1.72, -1.25], localYaw: 0.6, pose: 'watcher' },
+          { role: 'watcher', localPos: [0.0, 1.72, -1.95], localYaw: Math.PI, pose: 'watcher' },
         ],
         customAnimate: (elapsed) => {
           roofPod.rotation.y = Math.sin(elapsed * 0.52) * 0.45;
@@ -1523,13 +1783,15 @@ export function buildVehicleFleet(
       creamBody.castShadow = true;
       body.add(creamBody);
 
-      const orangeCabGlass = new THREE.Mesh(new THREE.BoxGeometry(1.16, 0.48, 1.28), matGlass);
-      orangeCabGlass.position.set(0, 1.54, -0.25);
-      body.add(orangeCabGlass);
+      addOpticalCabGlass(body, 1.16, 0.48, 1.28, 0, 1.54, -0.25);
       const orangeRoof = new THREE.Mesh(new THREE.BoxGeometry(1.22, 0.1, 1.34), matNomadOrange);
       orangeRoof.position.set(0, 1.82, -0.25);
       orangeRoof.castShadow = true;
       body.add(orangeRoof);
+
+      const hinges: DoorHingeSpec[] = [];
+      addAnimatedCabDoor(body, -0.62, 1.08, -0.25, 0.08, 0.72, 0.85, matNomadOrange, -1, hinges);
+      addAnimatedCabDoor(body, 0.62, 1.08, -0.25, 0.08, 0.72, 0.85, matNomadOrange, 1, hinges);
 
       const ws = new THREE.Mesh(new THREE.BoxGeometry(1.06, 0.1, 0.08), matNomadOrange);
       ws.position.set(0, 1.4, 0.42);
@@ -1597,10 +1859,10 @@ export function buildVehicleFleet(
 
       return {
         leds,
+        doorController: createDoorHatchController(hinges),
         seatAnchors: [
           { role: 'driver', localPos: [-0.28, 1.36, -0.2], localYaw: 0, pose: 'driver' },
           { role: 'copilot', localPos: [0.28, 1.36, -0.2], localYaw: -0.12, pose: 'copilot' },
-          { role: 'passenger', localPos: [0.0, 1.38, -1.04], localYaw: 0.15, pose: 'copilot' },
         ],
         customAnimate: (elapsed) => {
           autocannon.rotation.y = Math.sin(elapsed * 0.78) * 0.62;
@@ -1661,20 +1923,35 @@ export function buildVehicleFleet(
       crate.position.set(1.02, 0.96, -0.65);
       body.add(crate);
 
-      // Armored conning tower + open commander hatch rim + searchlight pod + long Gun Tank cannon
-      const cupola = new THREE.Mesh(new THREE.CylinderGeometry(0.62, 0.78, 1.12, 10), matBoilerOlive);
-      cupola.position.set(0, 2.15, -0.45);
+      // Armored conning tower + glazed commander bridge + hatch + searchlight pod + long Gun Tank cannon
+      const cupola = new THREE.Mesh(new THREE.CylinderGeometry(0.62, 0.78, 0.85, 10), matBoilerOlive);
+      cupola.position.set(0, 1.98, -0.45);
       cupola.castShadow = true;
       body.add(cupola);
 
+      addOpticalCabGlass(body, 1.18, 0.58, 1.02, 0, 2.48, -0.45);
+
       const hatchWell = new THREE.Mesh(new THREE.CylinderGeometry(0.42, 0.42, 0.14, 12), matRubber);
-      hatchWell.position.set(0, 2.66, -0.45);
+      hatchWell.position.set(0, 2.74, -0.45);
       body.add(hatchWell);
 
       const hatchRim = new THREE.Mesh(new THREE.TorusGeometry(0.44, 0.065, 8, 16), matBrass);
       hatchRim.rotation.x = Math.PI / 2;
-      hatchRim.position.set(0, 2.73, -0.45);
+      hatchRim.position.set(0, 2.81, -0.45);
       body.add(hatchRim);
+
+      const hinges: DoorHingeSpec[] = [];
+      const hatchLidPivot = new THREE.Group();
+      hatchLidPivot.position.set(0, 2.81, -0.88);
+      const hatchLid = new THREE.Mesh(new THREE.CylinderGeometry(0.42, 0.42, 0.07, 12), matBrass);
+      hatchLid.position.set(0, 0.04, 0.42);
+      hatchLidPivot.add(hatchLid);
+      body.add(hatchLidPivot);
+      hinges.push({ pivot: hatchLidPivot, axis: 'x', closedAngle: 0, openAngle: -1.35 });
+
+      const flagNodes: ClothFlagNode[] = [];
+      attachBigVehicleFlag(body, -0.78, 1.56, -2.18, flagNodes, false);
+      attachBigVehicleFlag(body, 0.78, 1.56, -2.18, flagNodes, true);
 
       const gunTurret = new THREE.Group();
       gunTurret.position.set(0, 2.25, -0.15);
@@ -1707,7 +1984,7 @@ export function buildVehicleFleet(
         ledY: 1.98,
         rearY: 0.72,
         widthX: 0.62,
-        strobePos: [0, 2.78, -0.45],
+        strobePos: [0, 2.86, -0.45],
         strobeColor: 0xff3b28,
         beamLength: 6.2,
         beamRadius: 1.25,
@@ -1716,10 +1993,14 @@ export function buildVehicleFleet(
 
       return {
         leds,
+        doorController: createDoorHatchController(hinges),
+        flagNodes,
         seatAnchors: [
-          { role: 'driver', localPos: [0.0, 2.34, -0.45], localYaw: 0, pose: 'driver' },
-          { role: 'copilot', localPos: [-0.78, 0.86, -0.72], localYaw: -0.35, pose: 'copilot' },
-          { role: 'passenger', localPos: [0.78, 0.86, -1.42], localYaw: 0.4, pose: 'copilot' },
+          { role: 'driver', localPos: [-0.28, 2.28, -0.45], localYaw: 0, pose: 'driver' },
+          { role: 'copilot', localPos: [0.3, 2.28, -0.45], localYaw: -0.1, pose: 'copilot' },
+          { role: 'watcher', localPos: [-0.78, 0.86, -0.72], localYaw: -0.45, pose: 'watcher' },
+          { role: 'watcher', localPos: [0.78, 0.86, -1.42], localYaw: 0.45, pose: 'watcher' },
+          { role: 'watcher', localPos: [-0.78, 0.86, -1.68], localYaw: Math.PI * 0.85, pose: 'watcher' },
         ],
         customAnimate: (elapsed) => {
           turbineSpin.rotation.z = elapsed * 8.5;
@@ -1783,6 +2064,14 @@ export function buildVehicleFleet(
       turretDome.position.y = 0.26;
       turret.add(turretDome);
 
+      addOpticalCabGlass(body, 1.48, 0.56, 0.96, 0, 1.24, 0.98);
+      const hinges: DoorHingeSpec[] = [];
+      addAnimatedCabDoor(body, -0.88, 0.68, 0.92, 0.08, 0.62, 0.65, matTealSteel, -1, hinges);
+      addAnimatedCabDoor(body, 0.88, 0.68, 0.92, 0.08, 0.62, 0.65, matTealSteel, 1, hinges);
+
+      const flagNodes: ClothFlagNode[] = [];
+      attachBigVehicleFlag(body, -0.78, 1.18, -1.65, flagNodes, false);
+
       const mainGun = buildGunTankCannon(matTealSteel, matGunmetal);
       mainGun.scale.setScalar(0.84);
       mainGun.position.set(-0.14, 0.24, 0.28);
@@ -1808,10 +2097,14 @@ export function buildVehicleFleet(
 
       return {
         leds,
+        doorController: createDoorHatchController(hinges),
+        flagNodes,
         seatAnchors: [
-          { role: 'driver', localPos: [0.0, 1.18, 1.02], localYaw: 0, pose: 'driver' },
-          { role: 'copilot', localPos: [-0.58, 1.18, -0.95], localYaw: -0.35, pose: 'copilot' },
-          { role: 'passenger', localPos: [0.58, 1.18, -0.95], localYaw: 0.35, pose: 'copilot' },
+          { role: 'driver', localPos: [-0.3, 1.18, 1.02], localYaw: 0, pose: 'driver' },
+          { role: 'copilot', localPos: [0.3, 1.18, 1.02], localYaw: -0.1, pose: 'copilot' },
+          { role: 'watcher', localPos: [-0.58, 1.18, -1.05], localYaw: -0.45, pose: 'watcher' },
+          { role: 'watcher', localPos: [0.58, 1.18, -1.05], localYaw: 0.45, pose: 'watcher' },
+          { role: 'watcher', localPos: [0.0, 1.18, -1.48], localYaw: Math.PI, pose: 'watcher' },
         ],
         customAnimate: (elapsed) => {
           turret.rotation.y = Math.sin(elapsed * 0.65) * 0.52;
@@ -1827,6 +2120,187 @@ export function buildVehicleFleet(
     2.25,
   );
 
+  // =========================================================================
+  // C. NEW REFERENCE FLEET (5 AI-Inspired Vehicles with Optical Glass, Doors, & Flags)
+  // =========================================================================
+  const refOpts = { textures, gradientMap, mistUniforms, isSoftwareGl };
+
+  // 12. The FROG #1 Racing Dune Buggy (2 Seats, Gullwing Canopy Doors)
+  registerVehicle(
+    'frog-buggy',
+    'combat',
+    9.5,
+    -7.2,
+    0.45,
+    [1.65, 2.2],
+    1.25,
+    0.85,
+    0.58,
+    (body, wheels) => {
+      const built = buildFrogBuggyModel(body, refOpts);
+      wheels.push(...built.wheels);
+      const leds = attachVehicleLedSystem(body, {
+        ...built.ledConfig,
+        withSpotLight: !isSoftwareGl,
+      });
+      return {
+        leds,
+        seatAnchors: built.seatAnchors,
+        doorController: built.doorController,
+        flagNodes: built.flagNodes,
+        customAnimate: built.customAnimate,
+      };
+    },
+    [
+      [9.5, -7.2],
+      [1.5, -4.0],
+      [-10.0, -4.5],
+      [1.5, -4.0],
+    ],
+    3.2,
+  );
+
+  // 13. Solaris Cyber Interceptor (2 Seats, Split-Canopy Gullwing Hatches)
+  registerVehicle(
+    'solaris-interceptor',
+    'combat',
+    44.0,
+    12.0,
+    -1.2,
+    [1.75, 2.65],
+    1.45,
+    0.88,
+    0.48,
+    (body, wheels) => {
+      const built = buildSolarisInterceptorModel(body, refOpts);
+      wheels.push(...built.wheels);
+      const leds = attachVehicleLedSystem(body, {
+        ...built.ledConfig,
+        withSpotLight: !isSoftwareGl,
+      });
+      return {
+        leds,
+        seatAnchors: built.seatAnchors,
+        doorController: built.doorController,
+        flagNodes: built.flagNodes,
+        customAnimate: built.customAnimate,
+      };
+    },
+    [
+      [44.0, 12.0],
+      [62.0, 14.0],
+      [50.0, -4.0],
+      [32.0, 6.0],
+    ],
+    3.8,
+  );
+
+  // 14. Expedition 4x4 Tactical Van Rig (5 Seats, Side Doors, Dynamic Flags)
+  registerVehicle(
+    'expedition-4x4-rig',
+    'combat',
+    -32.0,
+    11.5,
+    0.95,
+    [2.1, 3.1],
+    1.7,
+    0.95,
+    0.64,
+    (body, wheels) => {
+      const built = buildExpedition4x4Model(body, refOpts);
+      wheels.push(...built.wheels);
+      const leds = attachVehicleLedSystem(body, {
+        ...built.ledConfig,
+        withSpotLight: true,
+      });
+      return {
+        leds,
+        seatAnchors: built.seatAnchors,
+        doorController: built.doorController,
+        flagNodes: built.flagNodes,
+        customAnimate: built.customAnimate,
+      };
+    },
+    [
+      [-32.0, 11.5],
+      [-58.0, 12.0],
+      [-42.0, 4.0],
+      [-18.0, 12.5],
+    ],
+    2.7,
+  );
+
+  // 15. Valkyrie Cyber Superbike (2 Seats, Aero Canopy Hinge)
+  registerVehicle(
+    'valkyrie-superbike',
+    'combat',
+    -36.0,
+    -52.0,
+    1.55,
+    [1.2, 1.9],
+    1.15,
+    0.4,
+    0.46,
+    (body, wheels) => {
+      const built = buildValkyrieSuperbikeModel(body, refOpts);
+      wheels.push(...built.wheels);
+      const leds = attachVehicleLedSystem(body, {
+        ...built.ledConfig,
+        withSpotLight: !isSoftwareGl,
+      });
+      return {
+        leds,
+        seatAnchors: built.seatAnchors,
+        doorController: built.doorController,
+        flagNodes: built.flagNodes,
+        customAnimate: built.customAnimate,
+      };
+    },
+    [
+      [-36.0, -52.0],
+      [-54.0, -52.0],
+      [-42.0, -56.0],
+      [-14.0, -54.0],
+    ],
+    4.1,
+  );
+
+  // 16. Aegis 6x6 Heavy Siege Tank (5 Seats, Crew Hatches, Dynamic War Flags)
+  registerVehicle(
+    'aegis-6x6-tank',
+    'combat',
+    -20.0,
+    15.0,
+    0.35,
+    [2.45, 3.65],
+    1.95,
+    1.08,
+    0.58,
+    (body, wheels) => {
+      const built = buildAegis6x6TankModel(body, refOpts);
+      wheels.push(...built.wheels);
+      const leds = attachVehicleLedSystem(body, {
+        ...built.ledConfig,
+        withSpotLight: true,
+      });
+      return {
+        leds,
+        seatAnchors: built.seatAnchors,
+        doorController: built.doorController,
+        flagNodes: built.flagNodes,
+        customAnimate: built.customAnimate,
+      };
+    },
+    [
+      [-20.0, 15.0],
+      [-8.0, 13.0],
+      [16.0, 12.5],
+      [24.0, 14.0],
+      [-2.0, 12.5],
+    ],
+    2.2,
+  );
+
   const setVehicleSelected = (id: string, selected: boolean) => {
     const v = vehicles.find((item) => item.id === id);
     if (!v) return;
@@ -1836,10 +2310,10 @@ export function buildVehicleFleet(
 
   const issueVehicleMoveOrder = (id: string, targetX: number, targetZ: number) => {
     const v = vehicles.find((item) => item.id === id);
-    if (!v) return;
+    if (!v || v.destroyed) return;
     v.manualOrder = {
-      x: Math.max(-52, Math.min(52, targetX)),
-      z: Math.max(-52, Math.min(52, targetZ)),
+      x: Math.max(-WORLD_PLAY_HALF_EXTENT, Math.min(WORLD_PLAY_HALF_EXTENT, targetX)),
+      z: Math.max(-WORLD_PLAY_HALF_EXTENT, Math.min(WORLD_PLAY_HALF_EXTENT, targetZ)),
     };
     v.commandMode = 'move';
   };
@@ -1853,16 +2327,63 @@ export function buildVehicleFleet(
 
   const resumeVehiclePatrol = (id: string) => {
     const v = vehicles.find((item) => item.id === id);
-    if (!v) return;
+    if (!v || v.destroyed) return;
     v.manualOrder = null;
     v.commandMode = v.waypoints && v.waypoints.length > 1 && v.speed > 0 ? 'patrol' : 'hold';
   };
 
-  const update = (dt: number, elapsed: number, timeOfDay: TimeOfDayKind) => {
+  const resetAllVehicles = () => {
     for (const v of vehicles) {
+      v.seatController.clearPassengers();
+      v.hp = v.maxHp;
+      v.destroyed = false;
+      v.burning = false;
+      v.burnFlashTimer = 0;
+      v.burnFlameGroup.visible = false;
+      v.x = v.spawnX;
+      v.z = v.spawnZ;
+      v.facing = v.spawnFacing;
+      v.waypointIdx = v.waypoints && v.waypoints.length > 1 ? 1 : 0;
+      v.manualOrder = null;
+      v.commandMode = v.waypoints && v.waypoints.length > 1 && v.speed > 0 ? 'patrol' : 'hold';
+      const p = computeVehicleTerrainPose(v.x, v.z, v.facing, v.halfWheelBase, v.halfTrack);
+      v.root.position.set(v.x, p.y, v.z);
+      v.root.rotation.y = v.facing;
+      v.bodyTilt.rotation.x = p.pitch;
+      v.bodyTilt.rotation.z = p.roll;
+    }
+  };
+
+  const update = (
+    dt: number,
+    elapsed: number,
+    timeOfDay: TimeOfDayKind,
+    windSpeedMps = 8,
+    gustPulse = 0,
+  ) => {
+    for (const v of vehicles) {
+      v.doorController.update(dt);
+      if (v.flagNodes.length > 0) {
+        updateClothFlagNodes(v.flagNodes, v.facing, elapsed, windSpeedMps, gustPulse);
+      }
+
+      if (v.burnFlashTimer > 0) {
+        v.burnFlashTimer = Math.max(0, v.burnFlashTimer - dt);
+        v.burning = v.destroyed || v.burnFlashTimer > 0;
+      } else {
+        v.burning = v.destroyed;
+      }
+      v.burnFlameGroup.visible = v.burning;
+      if (v.burning) {
+        v.burnFlameGroup.children.forEach((child, idx) => {
+          const s = 0.85 + Math.sin(elapsed * 12.0 + idx * 1.9) * 0.25;
+          child.scale.set(1, s, 1);
+        });
+      }
+
       let movedDist = 0;
 
-      if (v.commandMode === 'move' && v.manualOrder) {
+      if (!v.destroyed && v.commandMode === 'move' && v.manualOrder) {
         const dx = v.manualOrder.x - v.x;
         const dz = v.manualOrder.z - v.z;
         const dist = Math.hypot(dx, dz);
@@ -1876,8 +2397,8 @@ export function buildVehicleFleet(
           const nextX = v.x + (dx / dist) * step;
           const nextZ = v.z + (dz / dist) * step;
 
-          // Keep land vehicles out of deep river/lake channel unless already crossing stone bridge
-          const onBridge = Math.abs(nextZ + 4.0) < 2.4 && Math.abs(nextX + 4.0) < 10.5;
+          // Keep land vehicles out of deep river/lake channel unless crossing any of the 3 bridges
+          const onBridge = Boolean(getBridgeAt(nextX, nextZ, 0.8, 0.2));
           if (!isInWater(nextX, nextZ) || onBridge) {
             v.x = nextX;
             v.z = nextZ;
@@ -1894,7 +2415,13 @@ export function buildVehicleFleet(
           while (diff < -Math.PI) diff += Math.PI * 2;
           v.facing += diff * Math.min(1, dt * 5.2);
         }
-      } else if (v.commandMode === 'patrol' && v.waypoints && v.waypoints.length > 1 && v.speed > 0) {
+      } else if (
+        !v.destroyed &&
+        v.commandMode === 'patrol' &&
+        v.waypoints &&
+        v.waypoints.length > 1 &&
+        v.speed > 0
+      ) {
         const target = v.waypoints[v.waypointIdx];
         const dx = target[0] - v.x;
         const dz = target[1] - v.z;
@@ -1943,17 +2470,28 @@ export function buildVehicleFleet(
       // Dynamic LED white front headlights, red rear taillights, and beacon pulse scaled by time of day
       const pulse = Math.sin(elapsed * 4.8 + v.leds.strobePhase) * 0.5 + 0.5;
       const ledState = getVehicleLedIntensities(timeOfDay, pulse);
-      v.leds.frontMat.emissiveIntensity = ledState.frontWhite;
-      v.leds.rearMat.emissiveIntensity = ledState.rearRed;
-      v.leds.strobeMat.emissiveIntensity = ledState.amberStrobe;
-      v.leds.beamMat.opacity = ledState.beamOpacity;
+      const aliveScale = v.destroyed ? 0.08 : 1;
+      v.leds.frontMat.emissiveIntensity = ledState.frontWhite * aliveScale;
+      v.leds.rearMat.emissiveIntensity = ledState.rearRed * aliveScale;
+      v.leds.strobeMat.emissiveIntensity = ledState.amberStrobe * (v.destroyed ? 0.15 : 1);
+      v.leds.beamMat.opacity = v.destroyed ? 0 : ledState.beamOpacity;
       if (v.leds.spotLight) {
-        v.leds.spotLight.intensity =
-          timeOfDay === 'night' ? 18.5 : timeOfDay === 'morning' ? 7.5 : 1.5;
+        v.leds.spotLight.intensity = v.destroyed
+          ? 0
+          : timeOfDay === 'night'
+            ? 18.5
+            : timeOfDay === 'morning'
+              ? 7.5
+              : 1.5;
       }
 
-      v.customAnimate(elapsed, dt, movedDist);
-      v.seatController.updateAnimations(elapsed, movedDist > 0.001 || v.commandMode === 'patrol');
+      if (!v.destroyed) {
+        v.customAnimate(elapsed, dt, movedDist);
+      }
+      v.seatController.updateAnimations(
+        elapsed,
+        !v.destroyed && (movedDist > 0.001 || v.commandMode === 'patrol'),
+      );
     }
   };
 
@@ -1980,6 +2518,7 @@ export function buildVehicleFleet(
     issueVehicleMoveOrder,
     setVehicleHold,
     resumeVehiclePatrol,
+    resetAllVehicles,
     update,
     dispose,
   };

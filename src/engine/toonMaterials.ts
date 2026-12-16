@@ -161,7 +161,7 @@ export function createAnimeSkyDome(): {
   mesh: THREE.Mesh;
   material: THREE.ShaderMaterial;
 } {
-  const geo = new THREE.SphereGeometry(210, 32, 20);
+  const geo = new THREE.SphereGeometry(390, 32, 20);
   const material = new THREE.ShaderMaterial({
     uniforms: {
       uTopColor: { value: new THREE.Color(0x52759b) },
@@ -240,8 +240,8 @@ export function createExplorationMistCanopy(mistUniforms: MistUniforms): {
   // Survival Horror Dual-Layer Contoured Mist:
   // Layer 1: Low creeping ground miasma (+1.25m) rolling across valleys & yards
   // Layer 2: Higher shroud canopy (+3.7m) hiding unexplored horrors beyond cursor & base
-  const size = 192;
-  const segs = 76;
+  const size = 360;
+  const segs = 96;
 
   const buildLayerGeo = (heightOffset: number) => {
     const geo = new THREE.PlaneGeometry(size, size, segs, segs);

@@ -3,9 +3,11 @@ import type { AnimalSpecies } from './rtsSelection';
 
 export type GameModeFSM =
   | 'MODE_RTS'
+  | 'MODE_EDITOR'
   | 'TRANSITION_TO_RPG'
   | 'MODE_RPG_BATTLE'
-  | 'TRANSITION_TO_RTS';
+  | 'TRANSITION_TO_RTS'
+  | 'MODE_GAME_OVER';
 
 export type HorrorArchetypeId =
   | 'tentacle-abomination'

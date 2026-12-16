@@ -16,15 +16,17 @@ export type AnimalActionState =
   | 'fly'
   | 'swim';
 
-export type SeatRole = 'driver' | 'copilot' | 'passenger';
+export type SeatRole = 'driver' | 'copilot' | 'watcher' | 'passenger';
 
-export const MAX_VEHICLE_SEATS = 3;
+export const MAX_SMALL_VEHICLE_SEATS = 2;
+export const MAX_BIG_VEHICLE_SEATS = 5;
+export const MAX_VEHICLE_SEATS = MAX_BIG_VEHICLE_SEATS;
 
 export interface TransportSeatAnchor {
   role: SeatRole;
   localPos: readonly [number, number, number];
   localYaw: number;
-  pose: 'driver' | 'copilot';
+  pose: 'driver' | 'copilot' | 'watcher';
 }
 
 export const CHARACTER_ANIMAL_SPECIES: Readonly<Record<string, AnimalSpecies>> = {
@@ -294,7 +296,7 @@ export interface TransportCandidate {
 }
 
 /**
- * Picks the nearest transport (vehicle, boat, or robot) with open capacity (< maxSeats, capped at 3).
+ * Picks the nearest transport (vehicle, boat, or robot) with open capacity (< t.maxSeats: 2 small, 5 big).
  */
 export function findNearestAvailableTransport<T extends TransportCandidate>(
   unitX: number,

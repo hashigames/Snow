@@ -23,8 +23,8 @@ export class MultiCameraRig {
 
   constructor(aspect: number, domElement: HTMLElement, isSoftwareGl: boolean) {
     this.isSoftwareGl = isSoftwareGl;
-    this.camera = new THREE.PerspectiveCamera(48, aspect, 0.3, 420);
-    this.camera.position.set(34, 24, 38);
+    this.camera = new THREE.PerspectiveCamera(48, aspect, 0.3, 680);
+    this.camera.position.set(44, 30, 48);
 
     this.controls = new OrbitControls(this.camera, domElement);
     this.controls.mouseButtons = {
@@ -35,7 +35,7 @@ export class MultiCameraRig {
     this.controls.enableDamping = !isSoftwareGl;
     this.controls.dampingFactor = 0.07;
     this.controls.minDistance = 8;
-    this.controls.maxDistance = 88;
+    this.controls.maxDistance = 175;
     this.controls.maxPolarAngle = Math.PI * 0.465; // Prevent dipping beneath terrain
     this.controls.minPolarAngle = 0.14;
     this.controls.target.set(0, 2, 0);
@@ -215,12 +215,12 @@ export class MultiCameraRig {
         _forward.normalize();
         _right.crossVectors(_forward, this.camera.up).normalize();
 
-        const panSpeed = 24 * dt;
+        const panSpeed = 30 * dt;
         const dx = (_forward.x * moveForward + _right.x * moveRight) * panSpeed;
         const dz = (_forward.z * moveForward + _right.z * moveRight) * panSpeed;
 
-        const nextTargetX = THREE.MathUtils.clamp(this.controls.target.x + dx, -45, 45);
-        const nextTargetZ = THREE.MathUtils.clamp(this.controls.target.z + dz, -45, 45);
+        const nextTargetX = THREE.MathUtils.clamp(this.controls.target.x + dx, -108, 108);
+        const nextTargetZ = THREE.MathUtils.clamp(this.controls.target.z + dz, -108, 108);
         const actualDx = nextTargetX - this.controls.target.x;
         const actualDz = nextTargetZ - this.controls.target.z;
 

@@ -96,6 +96,7 @@ export interface ActiveAnomalySnapshot {
   x: number;
   z: number;
   radius: number;
+  fireRadius: number;
   breachProgress: number; // 0..1 as anomaly approaches settlement
   nearIlluminatedDefense: boolean;
 }
@@ -111,17 +112,19 @@ export interface SirenSnapshot {
 }
 
 const ANOMALY_SPAWN_SLOTS: ReadonlyArray<readonly [number, number]> = [
-  [-28, -18],
-  [-26, 12],
-  [28, -20],
-  [-20, 22],
-  [26, 18],
-  [-30, -4],
-  [14, -28],
+  [-58, -54],
+  [-64, 14],
+  [62, 16],
+  [-32, -48],
+  [48, -36],
+  [-48, 44],
+  [52, -12],
+  [-26, 18],
+  [28, -22],
 ];
 
-const SETTLEMENT_CENTER_X = 14.5;
-const SETTLEMENT_CENTER_Z = -3.0;
+const SETTLEMENT_CENTER_X = 17.5;
+const SETTLEMENT_CENTER_Z = -3.5;
 export const SIREN_CYCLE_SECONDS = 90;
 
 /** Pure helper checking if a coordinate lies within an Illuminated Resolve defense radius */
@@ -160,15 +163,19 @@ export class SirenManager {
   // Single-Anomaly state (strictly at most 1 at any time!)
   private anomalyId: string | null = null;
   private anomalyArchetypeId: HorrorArchetypeId = 'tentacle-abomination';
-  private anomalyX = -18;
-  private anomalyZ = -14;
-  private anomalyStartDist = 34;
+  private anomalyX = -58;
+  private anomalyZ = -54;
+  private anomalyStartDist = 80;
   private readonly anomalyRadius = 5.4;
+  public readonly anomalyFireRadius = 10.5;
   private anomalyRingMesh: THREE.Mesh | null = null;
   private anomalyRingMat: THREE.ShaderMaterial | null = null;
   private anomalySpores: THREE.Points | null = null;
   private anomalyLight: THREE.PointLight | null = null;
   private anomalySilhouette: HorrorEnemyInstance | null = null;
+  private anomalyTorchGroup: THREE.Group | null = null;
+  private anomalyTorchFlames: THREE.Mesh[] = [];
+  private anomalyFireLight: THREE.PointLight | null = null;
 
   // Dynamic cursor flashlight cone visible during Siren darkness
   private cursorConeMesh: THREE.Mesh;
@@ -461,6 +468,14 @@ export class SirenManager {
     return this.darknessFactor;
   }
 
+  public getCycleCount(): number {
+    return this.cycleCount;
+  }
+
+  public setCycleCount(count: number): void {
+    this.cycleCount = Math.max(0, Math.floor(count));
+  }
+
   /** Spawns ONE concentrated Horror Anomaly Zone and activates the Siren event. */
   public triggerSiren(preferredArchetype?: HorrorArchetypeId): ActiveAnomalySnapshot {
     // Enforce Single-Anomaly Spawn Rule: clear any previous anomaly before creating a new one
@@ -521,10 +536,69 @@ export class SirenManager {
     this.anomalySpores.position.set(this.anomalyX, gy, this.anomalyZ);
     this.anomalyGroup.add(this.anomalySpores);
 
-    // Eerie crimson anomaly beacon light
-    this.anomalyLight = new THREE.PointLight(spec.accentHex, 5.2, 20, 1.3);
+    // Eerie crimson anomaly beacon light + warm Radial Torch Fire point light
+    this.anomalyLight = new THREE.PointLight(spec.accentHex, 5.2, 22, 1.3);
     this.anomalyLight.position.set(this.anomalyX, gy + 2.8, this.anomalyZ);
     this.anomalyGroup.add(this.anomalyLight);
+
+    this.anomalyFireLight = new THREE.PointLight(0xff5a18, 9.5, 28, 1.25);
+    this.anomalyFireLight.position.set(this.anomalyX, gy + 2.2, this.anomalyZ);
+    this.anomalyGroup.add(this.anomalyFireLight);
+
+    // Radial Red-Darkness Torch Fire ring (10.5m hazard zone burning trees, stones, bases, vehicles)
+    const torchGroup = new THREE.Group();
+    torchGroup.position.set(this.anomalyX, gy, this.anomalyZ);
+    const hazardRing = new THREE.Mesh(
+      new THREE.RingGeometry(this.anomalyFireRadius - 0.55, this.anomalyFireRadius, 36),
+      new THREE.MeshBasicMaterial({
+        color: 0xff451a,
+        transparent: true,
+        opacity: 0.48,
+        side: THREE.DoubleSide,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+      }),
+    );
+    hazardRing.rotation.x = -Math.PI * 0.5;
+    hazardRing.position.y = 0.16;
+    torchGroup.add(hazardRing);
+
+    const flameOuterGeo = new THREE.ConeGeometry(0.62, 2.35, 7);
+    flameOuterGeo.translate(0, 1.15, 0);
+    const flameCoreGeo = new THREE.ConeGeometry(0.32, 1.45, 6);
+    flameCoreGeo.translate(0, 0.72, 0);
+    const flameOuterMat = new THREE.MeshBasicMaterial({
+      color: 0xff4d14,
+      transparent: true,
+      opacity: 0.78,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    });
+    const flameCoreMat = new THREE.MeshBasicMaterial({
+      color: 0xfde047,
+      transparent: true,
+      opacity: 0.88,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    });
+
+    this.anomalyTorchFlames = [];
+    const plumeCount = this.isSoftwareGl ? 8 : 12;
+    for (let i = 0; i < plumeCount; i++) {
+      const ang = (i / plumeCount) * Math.PI * 2;
+      const rad = i % 2 === 0 ? this.anomalyFireRadius * 0.84 : this.anomalyFireRadius * 0.54;
+      const fx = Math.cos(ang) * rad;
+      const fz = Math.sin(ang) * rad;
+      const outer = new THREE.Mesh(flameOuterGeo, flameOuterMat);
+      outer.position.set(fx, 0.08, fz);
+      outer.rotation.y = ang;
+      const core = new THREE.Mesh(flameCoreGeo, flameCoreMat);
+      outer.add(core);
+      torchGroup.add(outer);
+      this.anomalyTorchFlames.push(outer);
+    }
+    this.anomalyTorchGroup = torchGroup;
+    this.anomalyGroup.add(torchGroup);
 
     // Distant twitching silhouette of the actual horror boss archetype!
     this.anomalySilhouette = createHorrorEnemyMesh({
@@ -564,6 +638,32 @@ export class SirenManager {
       this.anomalyGroup.remove(this.anomalyLight);
       this.anomalyLight = null;
     }
+    if (this.anomalyFireLight) {
+      this.anomalyGroup.remove(this.anomalyFireLight);
+      this.anomalyFireLight = null;
+    }
+    if (this.anomalyTorchGroup) {
+      this.anomalyGroup.remove(this.anomalyTorchGroup);
+      const disposedGeos = new Set<THREE.BufferGeometry>();
+      const disposedMats = new Set<THREE.Material>();
+      this.anomalyTorchGroup.traverse((obj) => {
+        if (obj instanceof THREE.Mesh) {
+          if (!disposedGeos.has(obj.geometry)) {
+            disposedGeos.add(obj.geometry);
+            obj.geometry.dispose();
+          }
+          const mList = Array.isArray(obj.material) ? obj.material : [obj.material];
+          for (const m of mList) {
+            if (!disposedMats.has(m)) {
+              disposedMats.add(m);
+              m.dispose();
+            }
+          }
+        }
+      });
+      this.anomalyTorchGroup = null;
+      this.anomalyTorchFlames = [];
+    }
     if (this.anomalySilhouette) {
       this.anomalyGroup.remove(this.anomalySilhouette.root);
       this.anomalySilhouette.dispose();
@@ -585,6 +685,7 @@ export class SirenManager {
       x: this.anomalyX,
       z: this.anomalyZ,
       radius: this.anomalyRadius,
+      fireRadius: this.anomalyFireRadius,
       breachProgress,
       nearIlluminatedDefense: hasIlluminatedResolveAt(this.anomalyX, this.anomalyZ, this.defenses),
     };
@@ -688,6 +789,19 @@ export class SirenManager {
       if (this.anomalyLight) {
         this.anomalyLight.position.set(this.anomalyX, gy + 2.8, this.anomalyZ);
         this.anomalyLight.intensity = 4.6 + Math.sin(elapsed * 3.8) * 1.4;
+      }
+      if (this.anomalyFireLight) {
+        this.anomalyFireLight.position.set(this.anomalyX, gy + 2.2, this.anomalyZ);
+        this.anomalyFireLight.intensity = 8.6 + Math.sin(elapsed * 13.5) * 2.2;
+      }
+      if (this.anomalyTorchGroup) {
+        this.anomalyTorchGroup.position.set(this.anomalyX, gy, this.anomalyZ);
+        for (let i = 0; i < this.anomalyTorchFlames.length; i++) {
+          const f = this.anomalyTorchFlames[i];
+          const flicker = 0.78 + Math.sin(elapsed * 12.5 + i * 1.7) * 0.28;
+          f.scale.set(0.9 + (flicker - 0.8) * 0.4, flicker * 1.25, 0.9 + (flicker - 0.8) * 0.4);
+          f.rotation.z = Math.sin(elapsed * 7.2 + i) * 0.14;
+        }
       }
       if (this.anomalySpores) {
         this.anomalySpores.position.set(this.anomalyX, gy, this.anomalyZ);

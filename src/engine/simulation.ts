@@ -22,16 +22,46 @@ export interface CameraPresetSpec {
   description: string;
 }
 
+export const WORLD_MESH_SIZE = 380;
+export const WORLD_HALF_EXTENT = 165;
+export const WORLD_PLAY_HALF_EXTENT = 112;
+
+export interface RiverBridgeSpec {
+  id: string;
+  label: string;
+  kind: 'timber' | 'stone' | 'steel';
+  z: number;
+  halfSpanX: number;
+  halfWidthZ: number;
+  deckY: number;
+}
+
+export interface OutpostSiteSpec {
+  id: 'main-base' | 'outpost-alpha' | 'outpost-beta' | 'outpost-gamma';
+  label: string;
+  x: number;
+  z: number;
+  maxHp: number;
+  plateauRadius: number;
+}
+
+export const OUTPOST_SITES: readonly OutpostSiteSpec[] = [
+  { id: 'main-base', label: 'Main Base Citadel', x: 17.5, z: -3.5, maxHp: 2500, plateauRadius: 16 },
+  { id: 'outpost-alpha', label: 'Outpost Alpha (North Gorge)', x: -56.0, z: -56.0, maxHp: 900, plateauRadius: 14 },
+  { id: 'outpost-beta', label: 'Outpost Beta (West Canyon)', x: -62.0, z: 12.0, maxHp: 900, plateauRadius: 14 },
+  { id: 'outpost-gamma', label: 'Outpost Gamma (East Ridge)', x: 64.0, z: 16.0, maxHp: 900, plateauRadius: 14 },
+];
+
 export const CAMERA_PRESETS: readonly CameraPresetSpec[] = [
   {
     id: 'free-orbit',
     label: 'Free Orbit',
     kind: 'rotational',
     hotkey: '1',
-    position: [34, 24, 38],
+    position: [44, 30, 48],
     target: [0, 2, 0],
-    fov: 48,
-    description: 'Drag to rotate 360°, scroll to zoom, right-drag or WASD to pan',
+    fov: 50,
+    description: 'Drag to rotate 360°, scroll to zoom, right-drag or WASD to pan across the 3x frontier',
   },
   {
     id: 'auto-orbit',
@@ -225,35 +255,79 @@ export function getRiverChannelFactor(x: number, z: number): number {
   return 1 - smoothstep(halfW * 0.45, halfW + 3.5, dist);
 }
 
+export const RIVER_BRIDGE_SPECS: readonly RiverBridgeSpec[] = [
+  {
+    id: 'bridge-north-timber',
+    label: 'North Gorge Timber Bridge',
+    kind: 'timber',
+    z: -54.0,
+    halfSpanX: 10.5,
+    halfWidthZ: 2.35,
+    deckY: WATER_LEVEL + 3.05,
+  },
+  {
+    id: 'bridge-central-stone',
+    label: 'Central Stone Arch Bridge',
+    kind: 'stone',
+    z: -4.0,
+    halfSpanX: 9.5,
+    halfWidthZ: 2.35,
+    deckY: WATER_LEVEL + 3.05,
+  },
+  {
+    id: 'bridge-south-steel',
+    label: 'South Steel Tactical Span',
+    kind: 'steel',
+    z: 12.5,
+    halfSpanX: 10.8,
+    halfWidthZ: 2.45,
+    deckY: WATER_LEVEL + 3.1,
+  },
+];
+
+export function getBridgeAt(x: number, z: number, padX = 0, padZ = 0): RiverBridgeSpec | null {
+  for (const b of RIVER_BRIDGE_SPECS) {
+    const cx = getRiverCenterX(b.z);
+    if (Math.abs(z - b.z) <= b.halfWidthZ + padZ && Math.abs(x - cx) <= b.halfSpanX + padX) {
+      return b;
+    }
+  }
+  return null;
+}
+
 /**
- * Deterministic heightfield for the winter alpine valley.
- * Shared across terrain geometry, tree grounding, cover placement, road paths, and patrols.
+ * Deterministic heightfield for the expanded 3x winter alpine canyon & outer outposts.
+ * Shared across terrain geometry, tree/rock grounding, cover placement, road paths, and patrols.
  */
 export function getTerrainHeight(x: number, z: number): number {
-  // Base gentle valley bowl rising toward outer mountain ridges
+  // Base gentle valley bowl rising toward distant outer mountain ridges (3x wider valley floor)
   const distFromCenter = Math.hypot(x, z);
-  const outerRidge = smoothstep(38, 105, distFromCenter) * 16.5;
+  const outerRidge = smoothstep(88, 175, distFromCenter) * 22.0;
 
-  // Gorge cliffs flanking the northern river entrance
+  // Canyon gorge cliffs flanking the far northern river entrance (z < -76)
   const northGorgeCliffs =
-    smoothstep(-16, -68, z) *
-    (Math.sin(x * 0.085) * 2.2 + smoothstep(8, 34, Math.abs(x - getRiverCenterX(z))) * 9.5);
+    smoothstep(-72, -135, z) *
+    (Math.sin(x * 0.065) * 2.6 + smoothstep(11, 44, Math.abs(x - getRiverCenterX(z))) * 12.0);
 
-  // Rolling snowdrifts & tactical hills
+  // Rolling snowdrifts & tactical canyon ridges
   const hills =
-    Math.sin(x * 0.055 + 0.4) * Math.cos(z * 0.05 - 0.3) * 1.45 +
-    Math.sin(x * 0.13 - z * 0.09) * 0.42 +
-    Math.cos(x * 0.028 + z * 0.032) * 1.8;
+    Math.sin(x * 0.048 + 0.4) * Math.cos(z * 0.045 - 0.3) * 1.55 +
+    Math.sin(x * 0.11 - z * 0.08) * 0.44 +
+    Math.cos(x * 0.025 + z * 0.028) * 1.75;
 
-  // Flatten tactical outpost plateau around (x: 10..26, z: -10..16)
-  const outpostDist = Math.hypot(x - 16, z - 2);
-  const outpostFlatten = 1 - smoothstep(8, 20, outpostDist) * 0.72;
+  // Flatten Central Main Base plateau + Three Outer Outpost plateaus
+  let outpostFlatten = 1.0;
+  for (const site of OUTPOST_SITES) {
+    const d = Math.hypot(x - site.x, z - site.z);
+    const f = 1 - smoothstep(site.plateauRadius * 0.55, site.plateauRadius * 1.3, d) * 0.78;
+    outpostFlatten = Math.min(outpostFlatten, f);
+  }
 
   // Flatten eastern village meadow around (x: 18..40, z: -28..-8)
   const villageDist = Math.hypot(x - 26, z + 18);
   const villageFlatten = 1 - smoothstep(10, 22, villageDist) * 0.75;
 
-  let h = 2.1 + hills * outpostFlatten * villageFlatten + outerRidge + northGorgeCliffs;
+  let h = 2.15 + hills * outpostFlatten * villageFlatten + outerRidge + northGorgeCliffs;
 
   // Carve river channel & glacial lake basin below WATER_LEVEL (0.0)
   const waterFactor = getRiverChannelFactor(x, z);
@@ -270,21 +344,31 @@ export function isInWater(x: number, z: number): boolean {
 }
 
 /**
- * Returns 0..1 mask indicating if (x, z) lies on the packed dirt tactical road
- * connecting the western approach across the stone bridge (z = -4) into the outpost & village.
+ * Returns 0..1 mask indicating if (x, z) lies on the packed tactical road network
+ * linking all 3 bridges, Main Base Citadel, and all 3 Outer Outposts.
  */
 export function getRoadFactor(x: number, z: number): number {
-  // Main east-west road crossing bridge at z = -4
-  const bridgeCurveZ = -4.0 + Math.sin(x * 0.065) * 3.2;
-  const distMain = Math.abs(z - bridgeCurveZ);
-  const mainRoad = x > -46 && x < 42 ? 1 - smoothstep(1.3, 2.9, distMain) : 0;
+  // Central east-west corridor crossing Stone Arch Bridge (z = -4)
+  const centralCurveZ = -4.0 + Math.sin(x * 0.055) * 3.0;
+  const centralRoad = x > -78 && x < 76 ? 1 - smoothstep(1.3, 3.0, Math.abs(z - centralCurveZ)) : 0;
 
-  // South spur from outpost (x ~ 14, z ~ -4 -> z ~ 16)
-  const spurCenterX = 14.5 + Math.sin(z * 0.12) * 1.4;
-  const distSpur = Math.abs(x - spurCenterX);
-  const southSpur = z > -5 && z < 22 ? 1 - smoothstep(1.1, 2.5, distSpur) : 0;
+  // North Gorge corridor crossing North Timber Bridge (z = -54) -> Outpost Alpha (-56, -56)
+  const northCurveZ = -54.0 + Math.sin(x * 0.045) * 2.4;
+  const northRoad = x > -76 && x < 68 ? 1 - smoothstep(1.2, 2.8, Math.abs(z - northCurveZ)) : 0;
 
-  return Math.max(mainRoad, southSpur);
+  // South Steel corridor crossing South Steel Span (z = +12.5) -> Outpost Beta (-62, 12) & Outpost Gamma (64, 16)
+  const southCurveZ = 12.5 + smoothstep(12, 68, x) * 3.5 + Math.sin(x * 0.05) * 1.8;
+  const southRoad = x > -76 && x < 78 ? 1 - smoothstep(1.2, 2.8, Math.abs(z - southCurveZ)) : 0;
+
+  // East tactical highway linking Outpost Gamma (64,16) -> Main Base (18,-4) -> NE Ridge
+  const eastX = 24.0 + smoothstep(-20, 28, z) * 36.0 + Math.sin(z * 0.08) * 1.6;
+  const eastSpur = z > -58 && z < 44 ? 1 - smoothstep(1.2, 2.7, Math.abs(x - eastX)) : 0;
+
+  // West canyon convoy road linking Outpost Alpha (-56,-56) <-> Outpost Beta (-62, 12) <-> Tank Yard
+  const westX = -56.0 + Math.sin(z * 0.06) * 3.5;
+  const westSpur = z > -64 && z < 36 ? 1 - smoothstep(1.2, 2.8, Math.abs(x - westX)) : 0;
+
+  return Math.max(centralRoad, northRoad, southRoad, eastSpur, westSpur);
 }
 
 /**
@@ -514,7 +598,7 @@ export interface DiscoveryMistGrid {
   revealedCount: number;
 }
 
-export function createDiscoveryGrid(size = 128, worldHalfExtent = 80): DiscoveryMistGrid {
+export function createDiscoveryGrid(size = 160, worldHalfExtent = WORLD_HALF_EXTENT): DiscoveryMistGrid {
   return {
     size,
     worldHalfExtent,
@@ -607,8 +691,7 @@ export function computeFootprintLifetimeSec(ambientTempC: number): number {
  */
 export function isSnowGroundForFootprints(x: number, z: number): boolean {
   if (isInWater(x, z)) return false;
-  const bridgeCenterX = getRiverCenterX(-4.0);
-  if (Math.abs(z + 4.0) < 2.35 && Math.abs(x - bridgeCenterX) < 8.4) {
+  if (getBridgeAt(x, z, 0.2, 0)) {
     return false;
   }
   return true;
@@ -1188,9 +1271,9 @@ export function computeVehicleTerrainPose(
 
   const sampleGround = (sx: number, sz: number) => {
     let gy = getTerrainHeight(sx, sz);
-    const bridgeCenterX = getRiverCenterX(-4.0);
-    if (Math.abs(sz + 4.0) < 2.2 && Math.abs(sx - bridgeCenterX) < 8.8) {
-      gy = Math.max(gy, WATER_LEVEL + 3.05);
+    const bridge = getBridgeAt(sx, sz, 0, -0.1);
+    if (bridge) {
+      gy = Math.max(gy, bridge.deckY);
     }
     return Math.max(WATER_LEVEL + 0.05, gy);
   };

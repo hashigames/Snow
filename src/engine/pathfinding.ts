@@ -1,4 +1,5 @@
 import {
+  getBridgeAt,
   getRiverCenterX,
   getRoadFactor,
   getTerrainHeight,
@@ -47,19 +48,30 @@ const STATIC_CIRCLE_OBSTACLES: ReadonlyArray<readonly [number, number, number]> 
   [-33.0, 16.0, 2.3],
   [22.0, 24.0, 2.5],
   [-32.0, -8.0, 2.8],
+  // Outer Outpost Bastions & Towers (Alpha, Beta, Gamma)
+  [-56.0, -56.0, 3.0],
+  [-62.0, 12.0, 3.0],
+  [64.0, 16.0, 3.0],
+  // Far 3x canyon rock spires
+  [-48.0, -32.0, 3.2],
+  [44.0, -48.0, 3.4],
+  [-74.0, -18.0, 3.6],
+  [76.0, -22.0, 3.4],
+  [48.0, 38.0, 3.1],
+  [-44.0, 34.0, 3.2],
 ];
 
 export function isOnStoneBridgeDeck(x: number, z: number): boolean {
-  const bridgeCenterX = getRiverCenterX(-4.0);
-  return Math.abs(z + 4.0) <= 1.75 && Math.abs(x - bridgeCenterX) <= 8.8;
+  const b = getBridgeAt(x, z, -0.4, -0.55);
+  return Boolean(b);
 }
 
 export function isWalkableTerrainPoint(x: number, z: number): boolean {
-  if (Math.abs(x) > 47.5 || Math.abs(z) > 47.5) return false;
+  if (Math.abs(x) > 103.5 || Math.abs(z) > 103.5) return false;
   if (isOnStoneBridgeDeck(x, z)) return true;
   if (isInWater(x, z)) return false;
   const y = getTerrainHeight(x, z);
-  if (y < WATER_LEVEL + 0.04 || y > 10.5) return false;
+  if (y < WATER_LEVEL + 0.04 || y > 13.5) return false;
   for (const [ox, oz, rad] of STATIC_CIRCLE_OBSTACLES) {
     if (Math.hypot(x - ox, z - oz) < rad) {
       return false;
@@ -74,7 +86,7 @@ export function isWalkableTerrainPoint(x: number, z: number): boolean {
 
 export function createNavGrid(
   covers: ReadonlyArray<DestructibleCoverState> = [],
-  halfExtent = 48,
+  halfExtent = 104,
   cellSize = 2.0,
 ): NavGrid {
   const cols = Math.floor((halfExtent * 2) / cellSize) + 1;

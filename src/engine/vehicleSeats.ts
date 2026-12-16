@@ -19,14 +19,17 @@ export interface SeatedOperativeVisual {
 
 export interface TransportSeatController {
   transportId: string;
+  maxSeats: number;
   seats: SeatedOperativeVisual[];
   getOccupiedCount: () => number;
   getOccupantIds: () => CharacterId[];
   getOccupantLabels: () => string[];
+  getOccupantRoles: () => Array<{ id: CharacterId; label: string; role: SeatRole }>;
   hasOccupant: (charId: CharacterId) => boolean;
   assignPassenger: (charId: CharacterId) => SeatRole | null;
   removePassenger: (charId: CharacterId) => boolean;
   clearPassengers: () => CharacterId[];
+  setOnDoorPulse?: (cb: () => void) => void;
   updateAnimations: (elapsed: number, isMoving: boolean, turnRate?: number) => void;
 }
 
@@ -150,6 +153,11 @@ function createSeatedRigVisual(
     rightArmPivot.rotation.x = -0.78;
     leftArmPivot.rotation.z = -0.14;
     rightArmPivot.rotation.z = 0.14;
+  } else if (anchor.pose === 'watcher') {
+    leftArmPivot.rotation.x = -0.62;
+    rightArmPivot.rotation.x = -0.92;
+    leftArmPivot.rotation.z = 0.14;
+    rightArmPivot.rotation.z = -0.18;
   } else {
     leftArmPivot.rotation.x = -0.38;
     rightArmPivot.rotation.x = -0.52;
@@ -194,6 +202,7 @@ export function attachTransportSeats(
   mistUniforms: MistUniforms,
 ): TransportSeatController {
   const clampedAnchors = anchors.slice(0, MAX_VEHICLE_SEATS);
+  let onDoorPulse: (() => void) | null = null;
   const seats = clampedAnchors.map((a) => {
     const visual = createSeatedRigVisual(a, gradientMap, mistUniforms);
     parentGroup.add(visual.seatRoot);
@@ -219,6 +228,20 @@ export function attachTransportSeats(
   const getOccupantLabels = (): string[] =>
     getOccupantIds().map((id) => getCharacterSpec(id).label);
 
+  const getOccupantRoles = (): Array<{ id: CharacterId; label: string; role: SeatRole }> => {
+    const out: Array<{ id: CharacterId; label: string; role: SeatRole }> = [];
+    for (const s of seats) {
+      if (s.occupantId) {
+        out.push({
+          id: s.occupantId,
+          label: getCharacterSpec(s.occupantId).label,
+          role: s.anchor.role,
+        });
+      }
+    }
+    return out;
+  };
+
   const hasOccupant = (charId: CharacterId): boolean =>
     seats.some((s) => s.occupantId === charId);
 
@@ -236,6 +259,7 @@ export function attachTransportSeats(
     freeSeat.hairMat.color.setHex(colors.hair);
     freeSeat.accentMat.color.setHex(spec.accentHex);
     freeSeat.seatRoot.visible = true;
+    onDoorPulse?.();
     return freeSeat.anchor.role;
   };
 
@@ -244,6 +268,7 @@ export function attachTransportSeats(
     if (!seat) return false;
     seat.occupantId = null;
     seat.seatRoot.visible = false;
+    onDoorPulse?.();
     return true;
   };
 
@@ -256,7 +281,14 @@ export function attachTransportSeats(
         s.seatRoot.visible = false;
       }
     }
+    if (removed.length > 0) {
+      onDoorPulse?.();
+    }
     return removed;
+  };
+
+  const setOnDoorPulse = (cb: () => void) => {
+    onDoorPulse = cb;
   };
 
   const updateAnimations = (elapsed: number, isMoving: boolean, turnRate = 0): void => {
@@ -274,8 +306,16 @@ export function attachTransportSeats(
         if (s.wheelMesh) {
           s.wheelMesh.rotation.z = -steerAngle * 1.4;
         }
+      } else if (s.anchor.pose === 'watcher') {
+        // Watchers actively sweep left/right perimeter and brace hand near brow/rail
+        const scanPhase = elapsed * 1.85 + i * 2.1;
+        s.headPivot.rotation.y = Math.sin(scanPhase) * 0.72;
+        s.headPivot.rotation.x = Math.cos(scanPhase * 0.8) * 0.12;
+        s.torsoPivot.rotation.y = Math.sin(scanPhase * 0.5) * 0.22;
+        s.torsoPivot.rotation.x = isMoving ? Math.sin(elapsed * 7.0 + i) * 0.04 : 0.02;
+        s.rightArmPivot.rotation.x = -0.88 + Math.sin(elapsed * 2.2 + i) * 0.16;
       } else {
-        // Copilot / passenger scans horizon and braces smoothly
+        // Copilot scans horizon and braces smoothly
         const lookPhase = elapsed * 1.35 + i * 1.8;
         s.headPivot.rotation.y = Math.sin(lookPhase) * 0.42;
         s.headPivot.rotation.x = Math.cos(lookPhase * 0.7) * 0.08;
@@ -287,14 +327,17 @@ export function attachTransportSeats(
 
   return {
     transportId,
+    maxSeats: clampedAnchors.length,
     seats,
     getOccupiedCount,
     getOccupantIds,
     getOccupantLabels,
+    getOccupantRoles,
     hasOccupant,
     assignPassenger,
     removePassenger,
     clearPassengers,
+    setOnDoorPulse,
     updateAnimations,
   };
 }
